@@ -21,6 +21,7 @@
 #include "cJSON.h"
 #include <string.h>
 #include <stdio.h>
+#include <errno.h>
 #include <fcntl.h>
 #include "lwip/sockets.h"
 
@@ -173,7 +174,7 @@ esp_err_t microlink_factory_reset(void) {
  * that a task can still reach is freed while its bit is set.
  *
  * A context whose tasks did not exit within CONFIG_ML_STOP_TIMEOUT_MS (a task
- * stuck in getaddrinfo() or a TCP connect, which cannot be interrupted) is
+ * stuck in getaddrinfo() or an AT-socket connect, which cannot be interrupted) is
  * not freed by microlink_destroy(); it is parked and released by a later
  * microlink_init()/microlink_destroy() once the task is gone.
  *
@@ -1101,6 +1102,64 @@ const char *microlink_imei_device_name(void) {
 
 uint64_t ml_get_time_ms(void) {
     return (uint64_t)(esp_timer_get_time() / 1000ULL);
+}
+
+int ml_connect_interruptible(microlink_t *ml, int sock,
+                             const struct sockaddr *addr, socklen_t addrlen,
+                             uint32_t timeout_ms) {
+    if (ml_shutdown_requested(ml)) {
+        errno = ECANCELED;
+        return -1;
+    }
+    if (ml_at_socket_is_at_fd(sock)) {
+        return ml_connect(sock, addr, addrlen);
+    }
+
+    int orig_flags = ml_fcntl(sock, F_GETFL, 0);
+    if (orig_flags < 0 || ml_fcntl(sock, F_SETFL, orig_flags | O_NONBLOCK) < 0) {
+        return ml_connect(sock, addr, addrlen);
+    }
+
+    int ret = ml_connect(sock, addr, addrlen);
+    if (ret < 0 && errno == EINPROGRESS) {
+        uint64_t deadline = ml_get_time_ms() + timeout_ms;
+        ret = -1;
+        while (!ml_shutdown_requested(ml)) {
+            uint64_t now = ml_get_time_ms();
+            if (now >= deadline) {
+                errno = ETIMEDOUT;
+                break;
+            }
+            uint32_t slice = (uint32_t)(deadline - now);
+            if (slice > 200) slice = 200;
+            fd_set wfds, efds;
+            FD_ZERO(&wfds);
+            FD_ZERO(&efds);
+            FD_SET(sock, &wfds);
+            FD_SET(sock, &efds);
+            struct timeval tv = { .tv_sec = slice / 1000, .tv_usec = (slice % 1000) * 1000 };
+            int sel = ml_select_fds(sock + 1, NULL, &wfds, &efds, &tv);
+            if (sel == 0) continue;
+            if (sel < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            int so_err = 0;
+            socklen_t so_len = sizeof(so_err);
+            if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err == 0) {
+                ret = 0;
+            } else {
+                errno = so_err ? so_err : EIO;
+            }
+            break;
+        }
+        if (ml_shutdown_requested(ml) && ret < 0) {
+            errno = ECANCELED;
+        }
+    }
+
+    ml_fcntl(sock, F_SETFL, orig_flags);
+    return ret;
 }
 
 /* ============================================================================

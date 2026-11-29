@@ -403,6 +403,7 @@ static int noise_recv(microlink_t *ml, ml_noise_state_t *noise,
  * ========================================================================== */
 
 static int do_tcp_connect(microlink_t *ml) {
+    if (ml_shutdown_requested(ml)) return -1;
     int64_t t_start = esp_timer_get_time();
 
     ESP_LOGI(TAG, "Resolving %s...", CTRL_HOST(ml));
@@ -418,6 +419,10 @@ static int do_tcp_connect(microlink_t *ml) {
 
     if (ml_getaddrinfo(CTRL_HOST(ml), ctrl_port, &hints, &res) != 0 || !res) {
         ESP_LOGE(TAG, "DNS resolve failed for %s", CTRL_HOST(ml));
+        return -1;
+    }
+    if (ml_shutdown_requested(ml)) {
+        ml_freeaddrinfo(res);
         return -1;
     }
 
@@ -448,13 +453,17 @@ static int do_tcp_connect(microlink_t *ml) {
 
     ESP_LOGI(TAG, "Connecting to %s:%s...", CTRL_HOST(ml), ctrl_port);
 
-    if (ml_connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
+    if (ml_connect_interruptible(ml, sock, res->ai_addr, res->ai_addrlen, 10000) < 0) {
         ESP_LOGE(TAG, "TCP connect failed: %d", errno);
         ml_close_sock(sock);
         ml_freeaddrinfo(res);
         return -1;
     }
     ml_freeaddrinfo(res);
+    if (ml_shutdown_requested(ml)) {
+        ml_close_sock(sock);
+        return -1;
+    }
 
     int64_t t_tcp = esp_timer_get_time();
     ESP_LOGI(TAG, "[TIMING] TCP connect: %ld ms (total: %ld ms)",
@@ -3057,6 +3066,7 @@ void ml_coord_task(void *arg) {
             ESP_LOGI(TAG, "Running STUN probe...");
             /* Pre-resolve STUN servers (cached, only resolves once) */
             ml_stun_resolve_servers(ml);
+            if (ml_shutdown_requested(ml)) break;
             /* Reset retry state for fresh probe sequence */
             ml->stun_retry_count = 1;  /* First probe counts as attempt 1 */
             ml->stun_using_fallback = false;
