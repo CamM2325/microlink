@@ -192,7 +192,7 @@ The header [`microlink.h`](components/microlink/include/microlink.h) is the refe
 | Callbacks | `microlink_set_state_callback`, `microlink_set_peer_callback` |
 | Names / IPs | `microlink_resolve`, `microlink_ip_to_str`, `microlink_parse_ip`, `microlink_default_device_name`, `microlink_imei_device_name` |
 | UDP | `microlink_udp_create`, `microlink_udp_send`, `microlink_udp_recv`, `microlink_udp_set_rx_callback`, `microlink_udp_get_local_port`, `microlink_udp_close` |
-| TCP (outbound) | `microlink_tcp_connect(ml, dest_ip, port, timeout_ms)`, `microlink_tcp_send`, `microlink_tcp_recv(sock, buf, len, timeout_ms)` → bytes or <0, `microlink_tcp_is_connected`, `microlink_tcp_close` |
+| TCP (outbound) | `microlink_prepare_peer(ml, dest_ip, timeout_ms)`, `microlink_tcp_connect(ml, dest_ip, port, timeout_ms)`, `microlink_tcp_send`, `microlink_tcp_recv(sock, buf, len, timeout_ms)` → bytes or <0, `microlink_tcp_is_connected`, `microlink_tcp_close` |
 
 Notes:
 

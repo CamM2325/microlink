@@ -48,6 +48,48 @@ struct microlink_tcp_socket {
  * Public API
  * ========================================================================== */
 
+esp_err_t microlink_prepare_peer(microlink_t *ml, uint32_t dest_ip,
+                                  uint32_t timeout_ms) {
+    if (!ml || dest_ip == 0) return ESP_ERR_INVALID_ARG;
+    if (ml->state != ML_STATE_CONNECTED) return ESP_ERR_INVALID_STATE;
+
+    if (ml_wg_mgr_peer_is_up(ml, dest_ip)) return ESP_OK;
+
+    /* Trigger WG handshake + DISCO to wake up the peer connection. */
+    esp_err_t err = ml_wg_mgr_post_request(ml, ML_PEER_REQ_HANDSHAKE, dest_ip);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not queue WG handshake request (%s)", esp_err_to_name(err));
+        return err;
+    }
+
+    /* Poll ml_wg_mgr_peer_is_up() — once the WG handshake completes,
+     * lwIP can route traffic through the tunnel. */
+    uint32_t wait_ms = 0;
+    const uint32_t max_wait = timeout_ms > 0 ? timeout_ms : 15000;
+    bool tunnel_up = ml_wg_mgr_peer_is_up(ml, dest_ip);
+
+    while (!tunnel_up && wait_ms < max_wait) {
+        if (ml->state != ML_STATE_CONNECTED) return ESP_ERR_INVALID_STATE;
+        vTaskDelay(pdMS_TO_TICKS(250));
+        wait_ms += 250;
+
+        tunnel_up = ml_wg_mgr_peer_is_up(ml, dest_ip);
+
+        /* Re-trigger handshake every 5s in case the first was dropped */
+        if (!tunnel_up && (wait_ms % 5000) == 0 && wait_ms < max_wait) {
+            ESP_LOGI(TAG, "WG tunnel not up after %lums, re-triggering handshake",
+                     (unsigned long)wait_ms);
+            tcp_request_handshake(ml, dest_ip);
+        }
+    }
+
+    if (tunnel_up) {
+        ESP_LOGI(TAG, "WG tunnel up after %lums", (unsigned long)wait_ms);
+        return ESP_OK;
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
 microlink_tcp_socket_t *microlink_tcp_connect(microlink_t *ml, uint32_t dest_ip,
                                                 uint16_t dest_port,
                                                 uint32_t timeout_ms) {
@@ -65,36 +107,15 @@ microlink_tcp_socket_t *microlink_tcp_connect(microlink_t *ml, uint32_t dest_ip,
     ESP_LOGI(TAG, "TCP connect to %s:%u (timeout=%lums)", ip_str, dest_port,
              (unsigned long)timeout_ms);
 
-    /* Trigger WG handshake + DISCO to wake up the peer connection.
-     * The tunnel may already be up if there's been recent traffic (wg_mgr
-     * then leaves the session alone). */
-    tcp_request_handshake(ml, dest_ip);
-
     /* Wait for WG tunnel to establish with this peer.
-     * Poll ml_wg_mgr_peer_is_up() — once the WG handshake completes,
-     * lwIP can route TCP through the tunnel. Without a valid session,
-     * connect() will fail with EHOSTUNREACH. */
-    uint32_t wait_ms = 0;
+     * Without a valid session, connect() will fail with EHOSTUNREACH. */
     uint32_t max_wait = timeout_ms > 0 ? timeout_ms : 15000;
-    bool tunnel_up = ml_wg_mgr_peer_is_up(ml, dest_ip);
-
-    while (!tunnel_up && wait_ms < max_wait) {
-        vTaskDelay(pdMS_TO_TICKS(500));
-        wait_ms += 500;
-
-        tunnel_up = ml_wg_mgr_peer_is_up(ml, dest_ip);
-
-        /* Re-trigger handshake every 5s in case the first was dropped */
-        if (!tunnel_up && (wait_ms % 5000) == 0) {
-            ESP_LOGI(TAG, "WG tunnel not up after %lums, re-triggering handshake",
-                     (unsigned long)wait_ms);
-            tcp_request_handshake(ml, dest_ip);
-        }
+    esp_err_t prep_err = microlink_prepare_peer(ml, dest_ip, max_wait);
+    if (prep_err == ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "Lost Tailscale connection while waiting for WG tunnel");
+        return NULL;
     }
-
-    if (tunnel_up) {
-        ESP_LOGI(TAG, "WG tunnel up after %lums", (unsigned long)wait_ms);
-    } else {
+    if (prep_err != ESP_OK) {
         ESP_LOGW(TAG, "WG tunnel not up after %lums, attempting connect anyway",
                  (unsigned long)max_wait);
     }
