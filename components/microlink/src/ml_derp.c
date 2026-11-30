@@ -651,10 +651,10 @@ void ml_derp_tx_task(void *arg) {
             if ((bits & ML_EVT_DERP_CONNECT_REQ) && !ml->derp.connected &&
                 !(bits & ML_EVT_DERP_RECONNECT)) {
                 /* Retry up to 3 times with 2s backoff */
-                for (int attempt = 0; attempt < 3 && !ml->derp.connected; attempt++) {
+                for (int attempt = 0; attempt < 3 && !ml->derp.connected && !ml_shutdown_requested(ml); attempt++) {
                     if (attempt > 0) {
                         ESP_LOGW(TAG, "DERP connect retry %d/3 in 2s...", attempt + 1);
-                        vTaskDelay(pdMS_TO_TICKS(2000));
+                        if (ml_sleep_interruptible(ml, 2000)) break;
                     } else {
                         ESP_LOGI(TAG, "DERP connect requested, connecting from I/O task");
                     }
@@ -666,29 +666,32 @@ void ml_derp_tx_task(void *arg) {
                         verbose_phase = true;
                         break;
                     }
+                    if (ml_shutdown_requested(ml)) break;
                     ESP_LOGW(TAG, "DERP connect attempt %d failed", attempt + 1);
                 }
             }
-            if (bits & ML_EVT_DERP_RECONNECT) {
+            if ((bits & ML_EVT_DERP_RECONNECT) && !ml_shutdown_requested(ml)) {
                 xEventGroupClearBits(ml->events, ML_EVT_DERP_RECONNECT);
                 ESP_LOGW(TAG, "DERP reconnect requested (was %s)",
                          ml->derp.connected ? "connected" : "disconnected");
                 ml_derp_disconnect(ml);
                 verbose_phase = false;
                 /* Auto-reconnect after disconnect */
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                for (int attempt = 0; attempt < 3 && !ml->derp.connected; attempt++) {
-                    if (attempt > 0) {
-                        ESP_LOGW(TAG, "DERP reconnect retry %d/3 in 2s...", attempt + 1);
-                        vTaskDelay(pdMS_TO_TICKS(2000));
+                if (!ml_sleep_interruptible(ml, 1000)) {
+                    for (int attempt = 0; attempt < 3 && !ml->derp.connected && !ml_shutdown_requested(ml); attempt++) {
+                        if (attempt > 0) {
+                            ESP_LOGW(TAG, "DERP reconnect retry %d/3 in 2s...", attempt + 1);
+                            if (ml_sleep_interruptible(ml, 2000)) break;
+                        }
+                        if (ml_shutdown_requested(ml)) break;
+                        if (ml_derp_connect(ml) == ESP_OK) {
+                            connected_since_ms = ml_get_time_ms();
+                            verbose_phase = true;
+                            break;
+                        }
+                        if (ml_shutdown_requested(ml)) break;
+                        ESP_LOGW(TAG, "DERP reconnect attempt %d failed", attempt + 1);
                     }
-                    if (ml_shutdown_requested(ml)) break;
-                    if (ml_derp_connect(ml) == ESP_OK) {
-                        connected_since_ms = ml_get_time_ms();
-                        verbose_phase = true;
-                        break;
-                    }
-                    ESP_LOGW(TAG, "DERP reconnect attempt %d failed", attempt + 1);
                 }
             }
         }
@@ -776,6 +779,7 @@ void ml_derp_tx_task(void *arg) {
  * ========================================================================== */
 
 esp_err_t ml_derp_connect(microlink_t *ml) {
+    if (ml_shutdown_requested(ml)) return ESP_FAIL;
     /* A failed session is only marked (connected=false) by the read/write
      * error paths. Free it before the TLS contexts and sockfd below are
      * re-initialised, or its TLS buffers and lwIP socket leak. */
@@ -860,6 +864,10 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         ESP_LOGE(TAG, "DNS resolve failed for %s", derp_host);
         return ESP_FAIL;
     }
+    if (ml_shutdown_requested(ml)) {
+        ml_freeaddrinfo(res);
+        return ESP_FAIL;
+    }
 
     int64_t t_derp_dns = esp_timer_get_time();
     ESP_LOGD(TAG, "[TIMING] DERP DNS: %ld ms", (long)((t_derp_dns - t_derp_start) / 1000));
@@ -871,18 +879,25 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         return ESP_FAIL;
     }
 
-    /* Set connect timeout */
+    /* Set socket I/O timeouts. */
     struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
     ml_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     ml_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    if (ml_connect(sock, res->ai_addr, res->ai_addrlen) < 0) {
-        ESP_LOGE(TAG, "TCP connect failed: %d", errno);
+    if (ml_connect_interruptible(ml, sock, res->ai_addr, res->ai_addrlen, DERP_CONNECT_TIMEOUT_MS) < 0) {
+        int err = errno;
+        if (!ml_shutdown_requested(ml)) {
+            ESP_LOGE(TAG, "TCP connect failed: %d", err);
+        }
         ml_close_sock(sock);
         ml_freeaddrinfo(res);
         return ESP_FAIL;
     }
     ml_freeaddrinfo(res);
+    if (ml_shutdown_requested(ml)) {
+        ml_close_sock(sock);
+        return ESP_FAIL;
+    }
 
     int64_t t_derp_tcp = esp_timer_get_time();
     ESP_LOGD(TAG, "[TIMING] DERP TCP connect: %ld ms", (long)((t_derp_tcp - t_derp_dns) / 1000));

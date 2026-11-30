@@ -176,6 +176,9 @@ States: `IDLE → WIFI_WAIT → CONNECTING → REGISTERING → CONNECTED`, plus 
   `CONFIG_ML_STOP_TIMEOUT_MS` (default 30 s). It returns `ESP_ERR_TIMEOUT` (and frees nothing) if a
   task is stuck in an uninterruptible call; call it again later. `microlink_start()` can then be
   called again on the same handle.
+- Coordination and DERP give each lwIP TCP connect attempt 10 seconds. Stopping cancels
+  a pending lwIP connect and wakes DERP retry delays. A DNS lookup or modem AT-socket
+  connect already in progress can still delay shutdown.
 - Close your UDP/TCP sockets before stopping. Don't call stop/destroy from a MicroLink callback.
 - `microlink_rebind()` moves an existing session to a new network interface without re-registering.
 - `microlink_factory_reset()` erases the device keys, cached peers **and** all settings stored by the

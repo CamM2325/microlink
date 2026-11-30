@@ -146,6 +146,7 @@ static esp_err_t ensure_stun_socket(microlink_t *ml) {
  * ========================================================================== */
 
 esp_err_t ml_stun_resolve_servers(microlink_t *ml) {
+    if (ml_shutdown_requested(ml)) return ESP_FAIL;
     struct addrinfo *res = NULL;
 
     /* Determine primary STUN host — use parsed DERPMap home region if available */
@@ -210,6 +211,7 @@ esp_err_t ml_stun_resolve_servers(microlink_t *ml) {
     }
 
     /* Resolve fallback: Google STUN */
+    if (ml_shutdown_requested(ml)) return ESP_FAIL;
     if (ml->stun_fallback_ip == 0) {
         struct addrinfo hints_any = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_DGRAM };
         if (ml_getaddrinfo(ML_STUN_FALLBACK_HOST, "19302", &hints_any, &res) == 0 && res) {
@@ -246,6 +248,7 @@ esp_err_t ml_stun_resolve_servers(microlink_t *ml) {
  * ========================================================================== */
 
 esp_err_t ml_stun_send_probe(microlink_t *ml, const char *server, uint16_t port) {
+    if (ml_shutdown_requested(ml)) return ESP_FAIL;
     /* Resolve STUN server — accept either IPv4 or IPv6 */
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_DGRAM };
     struct addrinfo *res = NULL;
