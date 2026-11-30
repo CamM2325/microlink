@@ -427,9 +427,10 @@ typedef struct microlink_tcp_socket microlink_tcp_socket_t;
  * @param ml Handle
  * @param dest_ip Destination VPN IP (host byte order)
  * @param timeout_ms Handshake timeout in ms (0 = default 15s)
- * @return ESP_OK when the peer session is ready, ESP_ERR_TIMEOUT on timeout,
- *         ESP_ERR_INVALID_ARG on invalid input, or ESP_ERR_INVALID_STATE if
- *         not connected
+ * @return ESP_OK when the peer session is ready, ESP_ERR_INVALID_ARG for invalid
+ *         input, ESP_ERR_INVALID_STATE if disconnected, ESP_ERR_TIMEOUT if the
+ *         handshake times out or the queue is full when posting the initial
+ *         request, or ESP_ERR_NO_MEM if allocating that request fails.
  *
  * Useful for applications using standard BSD sockets or external HTTP/TLS
  * clients routed through the WireGuard netif.
