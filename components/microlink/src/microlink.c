@@ -1117,7 +1117,7 @@ int ml_connect_interruptible(microlink_t *ml, int sock,
 
     int orig_flags = ml_fcntl(sock, F_GETFL, 0);
     if (orig_flags < 0 || ml_fcntl(sock, F_SETFL, orig_flags | O_NONBLOCK) < 0) {
-        return ml_connect(sock, addr, addrlen);
+        return -1;
     }
 
     int ret = ml_connect(sock, addr, addrlen);
@@ -1158,7 +1158,11 @@ int ml_connect_interruptible(microlink_t *ml, int sock,
         }
     }
 
-    ml_fcntl(sock, F_SETFL, orig_flags);
+    int connect_errno = errno;
+    if (ml_fcntl(sock, F_SETFL, orig_flags) < 0 && ret == 0) {
+        return -1;
+    }
+    if (ret < 0) errno = connect_errno;
     return ret;
 }
 

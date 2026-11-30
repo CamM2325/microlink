@@ -666,6 +666,7 @@ void ml_derp_tx_task(void *arg) {
                         verbose_phase = true;
                         break;
                     }
+                    if (ml_shutdown_requested(ml)) break;
                     ESP_LOGW(TAG, "DERP connect attempt %d failed", attempt + 1);
                 }
             }
@@ -688,6 +689,7 @@ void ml_derp_tx_task(void *arg) {
                             verbose_phase = true;
                             break;
                         }
+                        if (ml_shutdown_requested(ml)) break;
                         ESP_LOGW(TAG, "DERP reconnect attempt %d failed", attempt + 1);
                     }
                 }
@@ -877,13 +879,16 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         return ESP_FAIL;
     }
 
-    /* Set connect timeout */
+    /* Set socket I/O timeouts. */
     struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
     ml_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     ml_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     if (ml_connect_interruptible(ml, sock, res->ai_addr, res->ai_addrlen, DERP_CONNECT_TIMEOUT_MS) < 0) {
-        ESP_LOGE(TAG, "TCP connect failed: %d", errno);
+        int err = errno;
+        if (!ml_shutdown_requested(ml)) {
+            ESP_LOGE(TAG, "TCP connect failed: %d", err);
+        }
         ml_close_sock(sock);
         ml_freeaddrinfo(res);
         return ESP_FAIL;

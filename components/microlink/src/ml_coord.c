@@ -454,7 +454,10 @@ static int do_tcp_connect(microlink_t *ml) {
     ESP_LOGI(TAG, "Connecting to %s:%s...", CTRL_HOST(ml), ctrl_port);
 
     if (ml_connect_interruptible(ml, sock, res->ai_addr, res->ai_addrlen, 10000) < 0) {
-        ESP_LOGE(TAG, "TCP connect failed: %d", errno);
+        int err = errno;
+        if (!ml_shutdown_requested(ml)) {
+            ESP_LOGE(TAG, "TCP connect failed: %d", err);
+        }
         ml_close_sock(sock);
         ml_freeaddrinfo(res);
         return -1;
@@ -3094,6 +3097,7 @@ void ml_coord_task(void *arg) {
         case COORD_DNS_RESOLVE:
         case COORD_TCP_CONNECT:
             if (do_tcp_connect(ml) < 0) {
+                if (ml_shutdown_requested(ml)) break;
                 ESP_LOGE(TAG, "TCP connect failed, retrying...");
                 state = COORD_RECONNECTING;
                 break;
