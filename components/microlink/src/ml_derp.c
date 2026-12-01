@@ -160,20 +160,13 @@ static const uint8_t DISCO_MAGIC[6] = { 'T', 'S', 0xf0, 0x9f, 0x92, 0xac };
  * ========================================================================== */
 
 /**
- * Read exactly `len` bytes via TLS with timeout and WANT_READ retry.
- * Returns number of bytes read on success, -1 on error, -2 on timeout.
+ * Read exactly `len` bytes via TLS before a monotonic deadline.
+ * Returns bytes read on success, a negative error on failure, or -2 on timeout.
  */
-static int derp_tls_read_all(microlink_t *ml, uint8_t *data, size_t len, int timeout_ms) {
+static int derp_tls_read_until(microlink_t *ml, uint8_t *data, size_t len,
+                              uint64_t deadline_ms) {
     size_t received = 0;
-    uint64_t start_ms = ml_get_time_ms();
-
-    while (received < len) {
-        if (timeout_ms > 0 && (ml_get_time_ms() - start_ms) > (uint64_t)timeout_ms) {
-            ESP_LOGW(TAG, "derp_tls_read_all timeout (%d/%d bytes in %dms)",
-                     (int)received, (int)len, timeout_ms);
-            return -2;
-        }
-
+    while (received < len && ml_get_time_ms() < deadline_ms) {
         int ret = mbedtls_ssl_read(&ml->derp.ssl, data + received, len - received);
         if (ret < 0) {
             if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ||
@@ -186,7 +179,7 @@ static int derp_tls_read_all(microlink_t *ml, uint8_t *data, size_t len, int tim
                 return -1;
             }
             ESP_LOGE(TAG, "TLS read failed: -0x%04x", -ret);
-            return -1;
+            return ret;
         }
         if (ret == 0) {
             ESP_LOGW(TAG, "TLS connection closed by peer (%d/%d bytes)",
@@ -195,7 +188,17 @@ static int derp_tls_read_all(microlink_t *ml, uint8_t *data, size_t len, int tim
         }
         received += ret;
     }
+
+    /* The last read may block past the deadline even if it fills the buffer. */
+    if (ml_get_time_ms() >= deadline_ms) {
+        ESP_LOGW(TAG, "DERP TLS read timeout (%d/%d bytes)", (int)received, (int)len);
+        return -2;
+    }
     return (int)received;
+}
+
+static int derp_tls_read_all(microlink_t *ml, uint8_t *data, size_t len, int timeout_ms) {
+    return derp_tls_read_until(ml, data, len, ml_get_time_ms() + timeout_ms);
 }
 
 /**
@@ -399,21 +402,21 @@ static int poll_derp_read(microlink_t *ml) {
     }
     if (n <= 0) {
         ESP_LOGW(TAG, "DERP header read returned %d (0x%04x)", n, n < 0 ? -n : 0);
-        return n;
+        return n == 0 ? -1 : n;
     }
+
+    /* After the first bytes, the rest of the header and body share a budget. */
+    uint64_t deadline_ms = ml_get_time_ms() + 5000;
     if (n < 5) {
-        /* ssl_read returns at most the rest of the current TLS record, and
-         * a relay may split a frame header across records. Finish it; the
-         * stream is only misaligned if the rest never arrives. Same 5 s
-         * as the payload: the next record can be slow on the AT bridge. */
-        if (derp_tls_read_all(ml, header + n, 5 - n, 5000) < 0) {
-            ESP_LOGW(TAG, "DERP partial header: got %d of 5 bytes", n);
-            return -1;
-        }
+        int ret = derp_tls_read_until(ml, header + n, 5 - n, deadline_ms);
+        if (ret < 0) return ret;
     }
 
     uint8_t frame_type = header[0];
-    uint32_t len = (header[1] << 24) | (header[2] << 16) | (header[3] << 8) | header[4];
+    uint32_t len = ((uint32_t)header[1] << 24) |
+                   ((uint32_t)header[2] << 16) |
+                   ((uint32_t)header[3] << 8) |
+                   (uint32_t)header[4];
 
     uint8_t src_key[32] = {0};
     uint8_t *payload = NULL;
@@ -429,34 +432,13 @@ static int poll_derp_read(microlink_t *ml) {
         return -1;
     }
 
-    /* Read frame payload - we already got the header so payload should follow.
-     * Use longer timeout (2s) since we KNOW data is coming. */
     uint8_t *buf = ml_psram_malloc(len);
     if (!buf) return -1;
 
-    size_t total_read = 0;
-    uint64_t payload_start = ml_get_time_ms();
-    while (total_read < len) {
-        /* Safety timeout: 5 seconds for payload */
-        if (ml_get_time_ms() - payload_start > 5000) {
-            ESP_LOGW(TAG, "DERP payload timeout at %d/%lu bytes",
-                     (int)total_read, (unsigned long)len);
-            free(buf);
-            return -1;
-        }
-        n = mbedtls_ssl_read(&ml->derp.ssl, buf + total_read, len - total_read);
-        if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE ||
-            n == MBEDTLS_ERR_SSL_TIMEOUT) {
-            vTaskDelay(pdMS_TO_TICKS(5));
-            continue;
-        }
-        if (n <= 0) {
-            ESP_LOGW(TAG, "DERP payload read error: %d (0x%04x) at %d/%lu bytes",
-                     n, n < 0 ? -n : 0, (int)total_read, (unsigned long)len);
-            free(buf);
-            return n;
-        }
-        total_read += n;
+    int ret = derp_tls_read_until(ml, buf, len, deadline_ms);
+    if (ret < 0) {
+        free(buf);
+        return ret;
     }
 
     /* For RecvPacket (0x05): first 32 bytes are sender's public key */
