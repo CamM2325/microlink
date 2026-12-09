@@ -440,6 +440,10 @@ int nacl_box_beforenm(uint8_t *shared_key,
      */
     x25519(scalarmult_result, sender_sk, recipient_pk, 1);
 
+    /* A low-order public key yields a publicly predictable shared secret. */
+    static const uint8_t zero_shared[32] = {0};
+    if (memcmp(scalarmult_result, zero_shared, sizeof(scalarmult_result)) == 0) return -1;
+
     /* HSalsa20 to derive symmetric key */
     hsalsa20(shared_key, zero_nonce, scalarmult_result);
 
@@ -536,7 +540,7 @@ int nacl_box(uint8_t *ciphertext,
              const uint8_t *sender_sk) {
     uint8_t shared_key[32];
 
-    nacl_box_beforenm(shared_key, recipient_pk, sender_sk);
+    if (nacl_box_beforenm(shared_key, recipient_pk, sender_sk) != 0) return -1;
     int ret = nacl_box_afternm(ciphertext, plaintext, plaintext_len, nonce, shared_key);
 
     memset(shared_key, 0, sizeof(shared_key));
@@ -668,7 +672,7 @@ int nacl_box_open(uint8_t *plaintext,
                   const uint8_t *recipient_sk) {
     uint8_t shared_key[32];
 
-    nacl_box_beforenm(shared_key, sender_pk, recipient_sk);
+    if (nacl_box_beforenm(shared_key, sender_pk, recipient_sk) != 0) return -1;
     int ret = nacl_box_open_afternm(plaintext, ciphertext, ciphertext_len, nonce, shared_key);
 
     memset(shared_key, 0, sizeof(shared_key));

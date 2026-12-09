@@ -32,6 +32,7 @@
 #endif
 #include "arch/sys_arch.h" /* sys_thread_tcpip() - detects whether we're already on tcpip_thread */
 #include "nacl_box.h"
+#include "ml_peer_relay.h"
 #include "wireguardif.h"
 #include "wireguard.h"
 #include "wireguard-filter.h"
@@ -135,6 +136,7 @@ static inline bool disco_has_udp_path(const microlink_t *ml) {
 
 static int disco_udp_sendto(microlink_t *ml, const uint8_t *data, size_t len,
                              uint32_t dest_ip_hbo, uint16_t dest_port) {
+    if (!len) return -1;
 #ifdef CONFIG_ML_ZERO_COPY_WG
     if (ml->zc.pcb) {
         return (ml_zerocopy_send(ml, data, len, dest_ip_hbo, dest_port) == ESP_OK) ? len : -1;
@@ -156,11 +158,62 @@ static int disco_udp_sendto(microlink_t *ml, const uint8_t *data, size_t len,
  * WireGuard Output Callbacks (for magicsock mode)
  * ========================================================================== */
 
-/* Called by wireguard-lwip when a peer has no direct endpoint (DERP relay) */
+#define ML_RELAY_SLOTS 8
+#define ML_RELAY_BIND_RETRY_MS 1500
+
+typedef struct {
+    const microlink_t *owner;
+    ml_relay_addr_t addr;
+    uint32_t vni;
+    uint16_t local_port;
+    uint64_t deadline_ms;
+    uint8_t peer_key[32];
+} relay_route_t;
+
+static relay_route_t s_relay_routes[ML_RELAY_SLOTS];
+static portMUX_TYPE s_relay_route_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static err_t relay_udp_send(ml_relay_addr_t addr, uint16_t local_port, uint32_t vni,
+                            ml_relay_frame_t frame, const uint8_t *data, size_t len);
+
+void ml_wg_mgr_invalidate_relays(microlink_t *ml) {
+    taskENTER_CRITICAL(&s_relay_route_lock);
+    __atomic_add_fetch(&ml->relay_epoch, 1, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < ML_RELAY_SLOTS; i++) {
+        if (s_relay_routes[i].owner == ml) s_relay_routes[i].owner = NULL;
+    }
+    taskEXIT_CRITICAL(&s_relay_route_lock);
+}
+
+static bool relay_route_lookup(microlink_t *ml, const uint8_t peer_key[32], relay_route_t *route) {
+    bool found = false;
+    uint64_t now = ml_get_time_ms();
+    taskENTER_CRITICAL(&s_relay_route_lock);
+    for (size_t i = 0; i < ML_RELAY_SLOTS; i++) {
+        const relay_route_t *entry = &s_relay_routes[i];
+        if (entry->owner == ml && now < entry->deadline_ms &&
+            memcmp(entry->peer_key, peer_key, 32) == 0) {
+            *route = *entry;
+            found = true;
+            break;
+        }
+    }
+    taskEXIT_CRITICAL(&s_relay_route_lock);
+    return found;
+}
+
+/* When WireGuard has no direct endpoint, try a verified UDP peer relay, then DERP. */
 static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
                                 const uint8_t *data, size_t len, void *ctx) {
     microlink_t *ml = (microlink_t *)ctx;
-    if (!ml || !ml->derp.connected) {
+    if (!ml) return ERR_CONN;
+
+    relay_route_t route;
+    if (!ml_at_socket_is_ready() && relay_route_lookup(ml, peer_public_key, &route) &&
+        relay_udp_send(route.addr, route.local_port, route.vni, ML_RELAY_FRAME_WIREGUARD, data, len) == ERR_OK) {
+        return ERR_OK;
+    }
+    if (!ml->derp.connected) {
         ESP_LOGW(TAG, "DERP output cb: not connected, dropping %d bytes", (int)len);
         return ERR_CONN;
     }
@@ -225,25 +278,38 @@ typedef struct {
     struct pbuf *p;
     ip_addr_t dst;
     u16_t port;
+    u16_t local_port;
     err_t result;
     SemaphoreHandle_t done;
 } wg_udp_send_ctx_t;
 
+/* The relay packets must use the actual receive port even if the BSD
+ * socket fell back to an ephemeral port. Only touch the PCB on tcpip_thread. */
+static err_t wg_udp_send_with_port(struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *dst,
+                                    u16_t port, u16_t local_port) {
+    if (!local_port) return udp_sendto(pcb, p, dst, port);
+    u16_t original = pcb->local_port;
+    pcb->local_port = local_port;
+    err_t result = udp_sendto(pcb, p, dst, port);
+    pcb->local_port = original;
+    return result;
+}
+
 static void wg_udp_sendto_in_tcpip(void *arg) {
     wg_udp_send_ctx_t *sctx = (wg_udp_send_ctx_t *)arg;
-    sctx->result = udp_sendto(sctx->pcb, sctx->p, &sctx->dst, sctx->port);
+    sctx->result = wg_udp_send_with_port(sctx->pcb, sctx->p, &sctx->dst, sctx->port, sctx->local_port);
     xSemaphoreGive(sctx->done);
 }
 
 /* Shared by the byte-buffer (#28) and zero-copy pbuf (#33)
  * output callbacks: send directly when already on tcpip_thread, otherwise
  * dispatch and wait. Does not consume p. */
-static err_t wg_udp_sendto_any_ctx(struct pbuf *p, const ip_addr_t *dst, u16_t port) {
+static err_t wg_udp_sendto_any_ctx(struct pbuf *p, const ip_addr_t *dst, u16_t port, u16_t local_port) {
     if (sys_thread_tcpip(LWIP_CORE_LOCK_QUERY_HOLDER)) {
-        return udp_sendto(s_wg_output_pcb, p, dst, port);
+        return wg_udp_send_with_port(s_wg_output_pcb, p, dst, port, local_port);
     }
     wg_udp_send_ctx_t sctx = {
-        .pcb = s_wg_output_pcb, .p = p, .dst = *dst, .port = port,
+        .pcb = s_wg_output_pcb, .p = p, .dst = *dst, .port = port, .local_port = local_port,
         .done = xSemaphoreCreateBinary(),
     };
     if (!sctx.done) return ERR_MEM;
@@ -255,6 +321,21 @@ static err_t wg_udp_sendto_any_ctx(struct pbuf *p, const ip_addr_t *dst, u16_t p
     xSemaphoreTake(sctx.done, portMAX_DELAY);
     vSemaphoreDelete(sctx.done);
     return sctx.result;
+}
+
+static err_t relay_udp_send(ml_relay_addr_t addr, uint16_t local_port, uint32_t vni,
+                            ml_relay_frame_t frame, const uint8_t *data, size_t len) {
+    if (!s_wg_output_pcb || !local_port) return ERR_CONN;
+    if (len > ML_MAX_PACKET_SIZE) return ERR_BUF;
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, ML_RELAY_GENEVE_LEN + len, PBUF_RAM);
+    if (!p) return ERR_MEM;
+
+    ml_relay_encode_header(p->payload, frame, vni);
+    memcpy((uint8_t *)p->payload + ML_RELAY_GENEVE_LEN, data, len);
+    ip_addr_t dst = IPADDR4_INIT(htonl(addr.ip));
+    err_t err = wg_udp_sendto_any_ctx(p, &dst, addr.port, local_port);
+    pbuf_free(p);
+    return err;
 }
 
 /* Zero-copy WireGuard output. The encrypted pbuf is already PBUF_TRANSPORT
@@ -275,7 +356,7 @@ static err_t wg_udp_output_pbuf_cb(uint32_t dest_ip, uint16_t dest_port,
      * #28's thread-safety dispatch (this callback takes precedence over the
      * byte-buffer one, and also runs on the wg_mgr task for handshakes and
      * keepalives). */
-    return wg_udp_sendto_any_ctx(q, &dst, dest_port);
+    return wg_udp_sendto_any_ctx(q, &dst, dest_port, 0);
 }
 
 static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
@@ -314,7 +395,7 @@ static err_t wg_udp_output_cb(uint32_t dest_ip, uint16_t dest_port,
      * callback while blocked waiting on it) - hence the explicit check
      * rather than always dispatching. pbuf_alloc()/pbuf_free() aren't core
      * state and don't need this - only the actual PCB send does. */
-    err_t err = wg_udp_sendto_any_ctx(p, &dst, dest_port);
+    err_t err = wg_udp_sendto_any_ctx(p, &dst, dest_port, 0);
     pbuf_free(p);
     return err;
 }
@@ -1348,6 +1429,20 @@ esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip) {
  * DISCO Protocol
  * ========================================================================== */
 
+/* Caller reserves 62 bytes for the DISCO header plus the plaintext and MAC. */
+static size_t disco_seal(microlink_t *ml, const uint8_t *key,
+                         const uint8_t *plaintext, size_t len, uint8_t *out) {
+    uint8_t shared[32];
+    if (nacl_box_shared_get(shared, key, ml->disco_private_key) != 0) return 0;
+
+    memcpy(out, DISCO_MAGIC, sizeof(DISCO_MAGIC));
+    memcpy(out + 6, ml->disco_public_key, 32);
+    esp_fill_random(out + 38, DISCO_NONCE_LEN);
+    int ret = nacl_box_afternm(out + 62, plaintext, len, out + 38, shared);
+    mbedtls_platform_zeroize(shared, sizeof(shared));
+    return ret == 0 ? 62 + len + NACL_BOX_MACBYTES : 0;
+}
+
 /* dest_ip/dest_port: the single address this ping is sent to (host byte
  * order), or 0/0 when sent via DERP. Recorded in the probe so that a PONG only
  * proves a direct path to the exact address we pinged (Tailscale: one txid per
@@ -1368,24 +1463,8 @@ static void disco_build_ping(microlink_t *ml, int peer_idx, uint32_t round,
     memcpy(plaintext + 2, txid, DISCO_TXID_LEN);
     memcpy(plaintext + 14, ml->wg_public_key, 32);
 
-    /* Generate random nonce */
-    uint8_t nonce[DISCO_NONCE_LEN];
-    esp_fill_random(nonce, DISCO_NONCE_LEN);
-
-    /* Encrypt with NaCl box: our disco private key -> peer's disco public key */
-    uint8_t ciphertext[46 + NACL_BOX_MACBYTES];
-    uint8_t disco_shared[32];
-    nacl_box_shared_get(disco_shared, p->disco_key, ml->disco_private_key);
-    nacl_box_afternm(ciphertext, plaintext, sizeof(plaintext), nonce,
-                     disco_shared);
-
-    /* Build packet: magic(6) + our_disco_pubkey(32) + nonce(24) + ciphertext(62) = 124 bytes */
-    size_t pos = 0;
-    memcpy(out + pos, DISCO_MAGIC, 6); pos += 6;
-    memcpy(out + pos, ml->disco_public_key, 32); pos += 32;
-    memcpy(out + pos, nonce, DISCO_NONCE_LEN); pos += DISCO_NONCE_LEN;
-    memcpy(out + pos, ciphertext, sizeof(ciphertext)); pos += sizeof(ciphertext);
-    *out_len = pos;
+    *out_len = disco_seal(ml, p->disco_key, plaintext, sizeof(plaintext), out);
+    if (!*out_len) return;
 
     /* Track pending probe. A full table evicts the oldest probe rather than
      * dropping this one: dropping the new probe left a heartbeat pong
@@ -1418,15 +1497,10 @@ static void disco_build_ping(microlink_t *ml, int peer_idx, uint32_t round,
              slot, p->hostname, txid[0], txid[1], txid[2], txid[3]);
 }
 
-static void disco_build_pong(microlink_t *ml, int peer_idx,
-                               const uint8_t *txid,
-                               uint32_t src_ip, uint16_t src_port,
-                               uint8_t *out, size_t *out_len) {
-    ml_peer_t *p = &ml->peers[peer_idx];
-
+static void disco_pong_plaintext(uint8_t plaintext[32], const uint8_t *txid,
+                                  uint32_t src_ip, uint16_t src_port) {
     /* Plaintext: [type(1)][version(1)][txid(12)][src_addr(18)] = 32 bytes */
     /* src_addr: IPv6-mapped IPv4 (16 bytes) + port (2 bytes big-endian) */
-    uint8_t plaintext[32];
     plaintext[0] = DISCO_MSG_PONG;
     plaintext[1] = 0;
     memcpy(plaintext + 2, txid, DISCO_TXID_LEN);
@@ -1441,25 +1515,13 @@ static void disco_build_pong(microlink_t *ml, int peer_idx,
     plaintext[29] = src_ip & 0xFF;
     plaintext[30] = (src_port >> 8) & 0xFF;
     plaintext[31] = src_port & 0xFF;
+}
 
-    /* Generate random nonce */
-    uint8_t nonce[DISCO_NONCE_LEN];
-    esp_fill_random(nonce, DISCO_NONCE_LEN);
-
-    /* Encrypt */
-    uint8_t ciphertext[32 + NACL_BOX_MACBYTES];
-    uint8_t disco_shared[32];
-    nacl_box_shared_get(disco_shared, p->disco_key, ml->disco_private_key);
-    nacl_box_afternm(ciphertext, plaintext, sizeof(plaintext), nonce,
-                     disco_shared);
-
-    /* Build packet */
-    size_t pos = 0;
-    memcpy(out + pos, DISCO_MAGIC, 6); pos += 6;
-    memcpy(out + pos, ml->disco_public_key, 32); pos += 32;
-    memcpy(out + pos, nonce, DISCO_NONCE_LEN); pos += DISCO_NONCE_LEN;
-    memcpy(out + pos, ciphertext, sizeof(ciphertext)); pos += sizeof(ciphertext);
-    *out_len = pos;
+static void disco_build_pong(microlink_t *ml, int peer_idx, const uint8_t *txid,
+                             uint32_t src_ip, uint16_t src_port, uint8_t *out, size_t *out_len) {
+    uint8_t plaintext[32];
+    disco_pong_plaintext(plaintext, txid, src_ip, src_port);
+    *out_len = disco_seal(ml, ml->peers[peer_idx].disco_key, plaintext, sizeof(plaintext), out);
 }
 
 /* Ports real Tailscale's endpoint.go sendDiscoPingsLocked()/handleCallMeMaybe()
@@ -1918,54 +1980,287 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
     }
 }
 
-static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
-    if (pkt->len < 62) return;  /* magic(6) + key(32) + nonce(24) = 62 minimum */
+/* One candidate per peer. The manager owns handshake state; WireGuard's
+ * transmit callback only sees a short-lived snapshot of verified paths. */
+typedef struct {
+    ml_relay_offer_t offer;
+    ml_relay_addr_t addr;
+    uint32_t epoch;
+    uint32_t generation;
+    uint16_t local_port;
+    int peer_idx;
+    uint8_t peer_key[32];
+    uint8_t peer_disco[32];
+    uint8_t answer[ML_RELAY_BIND_LEN];
+    uint8_t txid[DISCO_TXID_LEN];
+    bool awaiting_pong;
+    bool ready;
+    uint64_t deadline_ms;
+    uint64_t next_send_ms;
+    uint64_t offered_ms;
+} relay_handshake_t;
 
-    /* Verify DISCO magic */
-    if (memcmp(pkt->data, DISCO_MAGIC, 6) != 0) return;
+static relay_handshake_t s_relay_handshakes[ML_RELAY_SLOTS];
 
-    ESP_LOGD(TAG, "DISCO RX: %d bytes via %s, disco_key=%02x%02x%02x%02x",
-             (int)pkt->len, pkt->via_derp ? "DERP" : "direct",
-             pkt->data[6], pkt->data[7], pkt->data[8], pkt->data[9]);
+static uint64_t relay_trust_ms(const relay_handshake_t *relay) {
+    return relay->offer.idle_ms < ML_DISCO_TRUST_DURATION_MS ?
+           relay->offer.idle_ms : ML_DISCO_TRUST_DURATION_MS;
+}
 
-    /* Extract sender's disco public key */
-    const uint8_t *sender_disco_key = pkt->data + 6;
+static ml_peer_t *relay_peer(microlink_t *ml, const relay_handshake_t *relay, uint64_t now) {
+    if (now >= relay->deadline_ms || relay->epoch != __atomic_load_n(&ml->relay_epoch, __ATOMIC_ACQUIRE) ||
+        relay->peer_idx >= ml->peer_count) return NULL;
 
-    /* Extract nonce */
-    const uint8_t *nonce = pkt->data + 38;
+    ml_peer_t *peer = &ml->peers[relay->peer_idx];
+    if (!peer->active || memcmp(peer->public_key, relay->peer_key, 32) != 0 ||
+        memcmp(peer->disco_key, relay->peer_disco, 32) != 0) return NULL;
+    return peer;
+}
 
-    /* Decrypt ciphertext */
-    const uint8_t *ciphertext = pkt->data + 62;
-    size_t ciphertext_len = pkt->len - 62;
+static void relay_publish(microlink_t *ml, size_t idx, const relay_handshake_t *relay) {
+    relay_route_t route = {0};
+    if (relay) {
+        route = (relay_route_t){
+            .owner = ml, .addr = relay->addr, .vni = relay->offer.vni,
+            .local_port = relay->local_port, .deadline_ms = relay->deadline_ms,
+        };
+        memcpy(route.peer_key, relay->peer_key, sizeof(route.peer_key));
+    }
+    taskENTER_CRITICAL(&s_relay_route_lock);
+    if (!relay || relay->epoch == __atomic_load_n(&ml->relay_epoch, __ATOMIC_RELAXED)) {
+        s_relay_routes[idx] = route;
+    }
+    taskEXIT_CRITICAL(&s_relay_route_lock);
+}
 
-    if (ciphertext_len < NACL_BOX_MACBYTES) return;
+static void relay_send_disco(microlink_t *ml, const relay_handshake_t *relay, ml_relay_addr_t addr,
+                             ml_relay_frame_t frame, const uint8_t *key,
+                             const uint8_t *plaintext, size_t len) {
+    uint8_t pkt[62 + ML_RELAY_BIND_LEN + NACL_BOX_MACBYTES];
+    size_t pkt_len = disco_seal(ml, key, plaintext, len, pkt);
+    if (pkt_len) relay_udp_send(addr, relay->local_port, relay->offer.vni, frame, pkt, pkt_len);
+}
 
-    /* Drop DISCO from disco keys that aren't in our netmap BEFORE any X25519:
-     * otherwise random sender keys force a full scalar multiplication per
-     * packet (unauthenticated CPU DoS, reachable via DERP). Tailscale's
-     * magicsock likewise ignores disco messages from unknown keys. */
-    if (find_peer_by_disco_key(ml, sender_disco_key) < 0) {
-        ESP_LOGD(TAG, "DISCO from unknown disco key, ignoring");
+static void relay_send_ping(microlink_t *ml, relay_handshake_t *relay) {
+    uint8_t ping[46] = { DISCO_MSG_PING, 0 };
+    esp_fill_random(relay->txid, sizeof(relay->txid));
+    memcpy(ping + 2, relay->txid, sizeof(relay->txid));
+    memcpy(ping + 14, ml->wg_public_key, 32);
+    relay->awaiting_pong = true;
+    relay_send_disco(ml, relay, relay->addr, ML_RELAY_FRAME_DISCO, relay->peer_disco, ping, sizeof(ping));
+}
+
+static void relay_probe(microlink_t *ml, relay_handshake_t *relay, uint64_t now) {
+    if (!relay->addr.port) {
+        uint8_t bind[ML_RELAY_BIND_LEN];
+        ml_relay_build_bind(bind, relay->offer.vni, relay->generation, relay->peer_disco);
+        for (size_t i = 0; i < relay->offer.addr_count; i++) {
+            relay_send_disco(ml, relay, relay->offer.addrs[i], ML_RELAY_FRAME_CONTROL,
+                             relay->offer.server_key, bind, sizeof(bind));
+        }
+    } else {
+        if (!relay->ready) {
+            relay_send_disco(ml, relay, relay->addr, ML_RELAY_FRAME_CONTROL,
+                             relay->offer.server_key, relay->answer, sizeof(relay->answer));
+        }
+        relay_send_ping(ml, relay);
+    }
+    uint64_t interval_ms = relay->ready ? relay_trust_ms(relay) / 3 : ML_RELAY_BIND_RETRY_MS;
+    relay->next_send_ms = now + (interval_ms > 0 ? interval_ms : 1);
+}
+
+static bool relay_addr_matches(ml_relay_addr_t addr, const ml_rx_packet_t *pkt) {
+    return addr.ip == pkt->src_ip && addr.port == pkt->src_port;
+}
+
+static void process_relay_offer(microlink_t *ml, const ml_rx_packet_t *pkt, int peer_idx,
+                                const uint8_t *msg, size_t len) {
+    if (!pkt->via_derp) return;
+    int derp_peer_idx = find_peer_by_key(ml, pkt->src_pubkey);
+    if (derp_peer_idx < 0 ||
+        memcmp(ml->peers[derp_peer_idx].disco_key, ml->peers[peer_idx].disco_key, 32) != 0) return;
+    peer_idx = derp_peer_idx;
+    ml_peer_t *peer = &ml->peers[peer_idx];
+    if (!ml->wg_netif || !s_wg_output_pcb || !disco_has_udp_path(ml) || ml_at_socket_is_ready() ||
+        !ml_config_peer_is_allowed(ml->config_httpd, peer->vpn_ip)) return;
+
+    uint32_t epoch = __atomic_load_n(&ml->relay_epoch, __ATOMIC_ACQUIRE);
+    uint16_t local_port = ml->disco_local_port;
+    if (!local_port) return;
+
+    ml_relay_offer_t offer;
+    if (!ml_relay_parse_offer(msg, len, ml->disco_public_key, peer->disco_key, &offer)) return;
+
+    uint64_t now = ml_get_time_ms();
+    int slot = -1;
+    for (int i = 0; i < ML_RELAY_SLOTS; i++) {
+        relay_handshake_t *relay = &s_relay_handshakes[i];
+        ml_peer_t *current = relay_peer(ml, relay, now);
+        if (!current) {
+            if (slot < 0) slot = i;
+        } else if (current == peer) {
+            if (relay->ready || now - relay->offered_ms < ML_RELAY_BIND_RETRY_MS ||
+                (memcmp(offer.server_key, relay->offer.server_key, 32) == 0 &&
+                 offer.lamport_id <= relay->offer.lamport_id)) return;
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) return;
+
+    relay_handshake_t *relay = &s_relay_handshakes[slot];
+    relay_publish(ml, slot, NULL);
+    *relay = (relay_handshake_t) {
+        .offer = offer, .peer_idx = peer_idx, .epoch = epoch, .local_port = local_port,
+        .deadline_ms = now + offer.bind_ms, .generation = esp_random(), .offered_ms = now,
+    };
+    if (!relay->generation) relay->generation = 1;
+    memcpy(relay->peer_key, peer->public_key, 32);
+    memcpy(relay->peer_disco, peer->disco_key, 32);
+
+    uint8_t shared[32];
+    if (nacl_box_shared_get(shared, offer.server_key, ml->disco_private_key) != 0) {
+        /* Retain the slot briefly to rate-limit repeated invalid server keys. */
+        relay->generation = 0;
+        relay->deadline_ms = now + ML_RELAY_BIND_RETRY_MS;
+        relay->next_send_ms = relay->deadline_ms;
         return;
+    }
+    mbedtls_platform_zeroize(shared, sizeof(shared));
+    if (relay_peer(ml, relay, ml_get_time_ms())) relay_probe(ml, relay, now);
+}
+
+static int relay_disco_slot(microlink_t *ml, const ml_rx_packet_t *pkt, ml_relay_frame_t frame,
+                            uint32_t vni, const uint8_t *sender, uint64_t now) {
+    for (int i = 0; i < ML_RELAY_SLOTS; i++) {
+        relay_handshake_t *relay = &s_relay_handshakes[i];
+        if (!relay->generation || relay->offer.vni != vni || !relay_peer(ml, relay, now)) continue;
+        if (frame == ML_RELAY_FRAME_DISCO) {
+            if (relay_addr_matches(relay->addr, pkt) && memcmp(relay->peer_disco, sender, 32) == 0) return i;
+        } else if (!relay->addr.port && memcmp(relay->offer.server_key, sender, 32) == 0) {
+            for (size_t j = 0; j < relay->offer.addr_count; j++) {
+                if (relay_addr_matches(relay->offer.addrs[j], pkt)) return i;
+            }
+        }
+    }
+    return -1;
+}
+
+static void process_relay_disco(microlink_t *ml, const ml_rx_packet_t *pkt, int slot,
+                                ml_relay_frame_t frame, const uint8_t *msg, size_t len) {
+    relay_handshake_t *relay = &s_relay_handshakes[slot];
+    uint64_t now = ml_get_time_ms();
+    ml_peer_t *peer = relay_peer(ml, relay, now);
+    if (!peer || msg[1] != 0) return;
+
+    if (frame == ML_RELAY_FRAME_CONTROL) {
+        if (!ml_relay_make_answer(relay->answer, msg, len, relay->offer.vni, relay->generation,
+                                  relay->peer_disco)) return;
+        relay->addr = (ml_relay_addr_t){ .ip = pkt->src_ip, .port = pkt->src_port };
+        relay_probe(ml, relay, now);
+        return;
+    }
+    if (msg[0] == DISCO_MSG_PING && len >= 14) {
+        uint8_t pong[32];
+        disco_pong_plaintext(pong, msg + 2, pkt->src_ip, pkt->src_port);
+        relay_send_disco(ml, relay, relay->addr, ML_RELAY_FRAME_DISCO, relay->peer_disco, pong, sizeof(pong));
+        return;
+    }
+    if (msg[0] != DISCO_MSG_PONG || len < 32 || !relay->awaiting_pong ||
+        memcmp(msg + 2, relay->txid, sizeof(relay->txid)) != 0) return;
+
+    relay->awaiting_pong = false;
+    bool first_pong = !relay->ready;
+    relay->ready = true;
+    uint64_t trust_ms = relay_trust_ms(relay);
+    relay->deadline_ms = now + trust_ms;
+    relay->next_send_ms = now + (trust_ms > 3 ? trust_ms / 3 : 1);
+    relay_publish(ml, slot, relay);
+    if (first_pong) {
+        ESP_LOGI(TAG, "UDP peer relay ready for %s (VNI %lu)", peer->hostname, (unsigned long)relay->offer.vni);
+        if (peer->wg_peer_index >= 0 && (!peer->has_direct_path || now >= peer->trust_until_ms)) {
+            struct netif *netif = ml->wg_netif;
+            u8_t idx = (u8_t)peer->wg_peer_index;
+            ip_addr_t no_direct = IPADDR4_INIT(0);
+            wireguardif_set_endpoint(netif, idx, &no_direct, 0);
+            if (wireguardif_peer_is_up(netif, idx, NULL, NULL) != ERR_OK) {
+                wireguardif_connect_derp(netif, idx);
+            }
+        }
+    }
+}
+
+static void relay_service(microlink_t *ml, uint64_t now) {
+    for (size_t i = 0; i < ML_RELAY_SLOTS; i++) {
+        relay_handshake_t *relay = &s_relay_handshakes[i];
+        if (!relay->deadline_ms) continue;
+        ml_peer_t *peer = relay_peer(ml, relay, now);
+        if (!peer || ml_at_socket_is_ready() || !ml_config_peer_is_allowed(ml->config_httpd, peer->vpn_ip)) {
+            relay_publish(ml, i, NULL);
+            relay->deadline_ms = 0;
+        } else if (now >= relay->next_send_ms) {
+            relay_probe(ml, relay, now);
+        }
+    }
+}
+
+static bool relay_wg_input_allowed(microlink_t *ml, const ml_rx_packet_t *pkt, uint32_t vni) {
+    uint64_t now = ml_get_time_ms();
+    for (size_t i = 0; i < ML_RELAY_SLOTS; i++) {
+        relay_handshake_t *relay = &s_relay_handshakes[i];
+        if (relay->ready && relay->offer.vni == vni && relay_addr_matches(relay->addr, pkt) &&
+            relay_peer(ml, relay, now)) return true;
+    }
+    return false;
+}
+
+
+static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    const uint8_t *data = pkt->data;
+    size_t len = pkt->len;
+    uint32_t vni = 0;
+    ml_relay_frame_t frame = pkt->via_derp ? ML_RELAY_FRAME_NONE : ml_relay_decode_header(data, len, &vni);
+    if (frame != ML_RELAY_FRAME_NONE) {
+        if (frame == ML_RELAY_FRAME_WIREGUARD || ml_at_socket_is_ready()) return;
+        data += ML_RELAY_GENEVE_LEN;
+        len -= ML_RELAY_GENEVE_LEN;
+    }
+    if (len < 62 + NACL_BOX_MACBYTES + 2 || memcmp(data, DISCO_MAGIC, 6) != 0) return;
+
+    const uint8_t *sender_disco_key = data + 6;
+    const uint8_t *nonce = data + 38;
+    const uint8_t *ciphertext = data + 62;
+    size_t ciphertext_len = len - 62;
+
+    /* Match a known peer or a pending/verified relay tuple before X25519. */
+    int peer_idx = -1;
+    int relay_slot = -1;
+    if (frame == ML_RELAY_FRAME_NONE) {
+        peer_idx = find_peer_by_disco_key(ml, sender_disco_key);
+        if (peer_idx < 0) return;
+    } else {
+        relay_slot = relay_disco_slot(ml, pkt, frame, vni, sender_disco_key, ml_get_time_ms());
+        if (relay_slot < 0) return;
     }
 
     size_t plaintext_len = ciphertext_len - NACL_BOX_MACBYTES;
     uint8_t *plaintext = malloc(plaintext_len);
     if (!plaintext) return;
 
-    /* Cached shared key: the X25519 inside nacl_box_open() costs ~30 ms and
-     * would otherwise run on every DISCO packet received. */
-    uint8_t disco_shared[32];
-    nacl_box_shared_get(disco_shared, sender_disco_key, ml->disco_private_key);
-
-    if (nacl_box_open_afternm(plaintext, ciphertext, ciphertext_len, nonce,
-                              disco_shared) != 0) {
-        ESP_LOGW(TAG, "DISCO decrypt failed");
+    uint8_t shared[32];
+    int ret = nacl_box_shared_get(shared, sender_disco_key, ml->disco_private_key);
+    if (ret == 0) {
+        ret = nacl_box_open_afternm(plaintext, ciphertext, ciphertext_len, nonce, shared);
+        mbedtls_platform_zeroize(shared, sizeof(shared));
+    }
+    if (ret != 0) {
+        ESP_LOGD(TAG, "DISCO decrypt failed");
         free(plaintext);
         return;
     }
 
-    if (plaintext_len < 2) {
+    if (relay_slot >= 0) {
+        process_relay_disco(ml, pkt, relay_slot, frame, plaintext, plaintext_len);
         free(plaintext);
         return;
     }
@@ -1978,16 +2273,13 @@ static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     case DISCO_MSG_PONG:
         process_disco_pong(ml, pkt, sender_disco_key, plaintext, plaintext_len);
         break;
+    case ML_RELAY_CALL_ME_MAYBE_VIA:
+        process_relay_offer(ml, pkt, peer_idx, plaintext, plaintext_len);
+        break;
     case DISCO_MSG_CALL_ME_MAYBE:
         {
             /* CallMeMaybe: after type(1)+version(1), payload is N x 18-byte entries
              * Each entry: 16-byte IP (IPv6 or IPv4-mapped) + 2-byte port (big-endian) */
-            int peer_idx = find_peer_by_disco_key(ml, sender_disco_key);
-            if (peer_idx < 0) {
-                ESP_LOGW(TAG, "CallMeMaybe from unknown peer");
-                break;
-            }
-
             const uint8_t *ep_data = plaintext + 2;
             size_t ep_data_len = plaintext_len - 2;
             int ep_count = ep_data_len / 18;
@@ -2129,17 +2421,32 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
      * calls ip_input → tcpip_input which posts to the TCPIP thread.
      * With PBUF_REF the backing data would be freed before the TCPIP
      * thread processes the packet. */
-    struct pbuf *p = pbuf_alloc(PBUF_RAW, pkt->len, PBUF_RAM);
+    const uint8_t *data = pkt->data;
+    size_t len = pkt->len;
+    uint32_t vni = 0;
+    bool via_peer_relay = !pkt->via_derp &&
+        ml_relay_decode_header(data, len, &vni) == ML_RELAY_FRAME_WIREGUARD;
+    if (via_peer_relay) {
+        if (len < ML_RELAY_GENEVE_LEN + 4 || ml_at_socket_is_ready() || !relay_wg_input_allowed(ml, pkt, vni)) {
+            free(pkt->data);
+            return;
+        }
+        data += ML_RELAY_GENEVE_LEN;
+        len -= ML_RELAY_GENEVE_LEN;
+    }
+    struct pbuf *p = pbuf_alloc(PBUF_RAW, len, PBUF_RAM);
     if (!p) {
         free(pkt->data);
         return;
     }
-    pbuf_take(p, pkt->data, pkt->len);
+    pbuf_take(p, data, len);
     free(pkt->data);  /* Original data no longer needed — pbuf has its own copy */
 
     /* Build source address */
     ip_addr_t addr;
-    if (pkt->via_derp) {
+    /* Both relay transports use an unspecified source to keep the relay's
+     * underlay address out of WireGuard endpoint roaming. */
+    if (pkt->via_derp || via_peer_relay) {
         ip_addr_set_any(false, &addr);
     } else {
         IP_SET_TYPE_VAL(addr, IPADDR_TYPE_V4);
@@ -2147,7 +2454,7 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     }
 
     /* Call WG RX handler — pbuf is PBUF_RAM so data survives async delivery */
-    wireguardif_network_rx(device, NULL, p, &addr, pkt->src_port);
+    wireguardif_network_rx(device, NULL, p, &addr, via_peer_relay ? 0 : pkt->src_port);
 }
 
 /* ============================================================================
@@ -2227,26 +2534,11 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
         return;
     }
 
-    /* Encrypt with NaCl box */
-    uint8_t nonce[DISCO_NONCE_LEN];
-    esp_fill_random(nonce, DISCO_NONCE_LEN);
-
-    uint8_t ciphertext[sizeof(plaintext) + NACL_BOX_MACBYTES];
-    uint8_t disco_shared[32];
-    nacl_box_shared_get(disco_shared, p->disco_key, ml->disco_private_key);
-    nacl_box_afternm(ciphertext, plaintext, pt_len, nonce, disco_shared);
-
-    /* Build packet: magic(6) + disco_pubkey(32) + nonce(24) + ciphertext */
     uint8_t pkt[256];
-    size_t pos = 0;
-    memcpy(pkt + pos, DISCO_MAGIC, 6); pos += 6;
-    memcpy(pkt + pos, ml->disco_public_key, 32); pos += 32;
-    memcpy(pkt + pos, nonce, DISCO_NONCE_LEN); pos += DISCO_NONCE_LEN;
-    size_t ct_len = pt_len + NACL_BOX_MACBYTES;
-    memcpy(pkt + pos, ciphertext, ct_len); pos += ct_len;
+    size_t len = disco_seal(ml, p->disco_key, plaintext, pt_len, pkt);
+    if (!len) return;
 
-    /* Send via DERP */
-    esp_err_t err = ml_derp_queue_send(ml, p->public_key, pkt, pos);
+    esp_err_t err = ml_derp_queue_send(ml, p->public_key, pkt, len);
     if (err == ESP_OK) {
         ESP_LOGD(TAG, "CallMeMaybe sent to %s (%d endpoints)", p->hostname, ep_count);
     } else {
@@ -2353,8 +2645,10 @@ bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip) {
 }
 
 void ml_wg_mgr_update_transport(microlink_t *ml) {
+    if (!ml) return;
+    ml_wg_mgr_invalidate_relays(ml);
 #if CONFIG_ML_ENABLE_CELLULAR
-    if (!ml || !ml->wg_netif) return;
+    if (!ml->wg_netif) return;
     struct netif *netif = (struct netif *)ml->wg_netif;
     bool at_ready = ml_at_socket_is_ready();
     wireguardif_force_derp_output(netif, at_ready);
@@ -2479,6 +2773,8 @@ void ml_wg_mgr_task(void *arg) {
 
     /* Initialize probe tracking (module statics survive a stop/start) */
     memset(pending_probes, 0, sizeof(pending_probes));
+    memset(s_relay_handshakes, 0, sizeof(s_relay_handshakes));
+    ml_wg_mgr_invalidate_relays(ml);
     s_disco_round = 0;
     disco_probe_start_idx = 0;
 
@@ -2521,6 +2817,7 @@ void ml_wg_mgr_task(void *arg) {
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
         /* Process peer updates from coord task (and app-side requests) */
         process_peer_updates(ml);
+        relay_service(ml, ml_get_time_ms());
         cmm_sweep_step(ml);
 
         /* Track DERP connection state for DISCO.
@@ -2643,6 +2940,7 @@ void ml_wg_mgr_task(void *arg) {
     }
 
     /* Shutdown WireGuard interface */
+    ml_wg_mgr_invalidate_relays(ml);
     wg_teardown_interface(ml);
     for (int i = 0; i < ML_MAX_PEERS; i++) {
         __atomic_store_n(&ml->wg_session_up_ip[i], 0, __ATOMIC_RELEASE);

@@ -23,7 +23,8 @@ before you rely on it.
 - **WireGuard** data plane on lwIP (based on [wireguard-lwip](https://github.com/smartalock/wireguard-lwip)),
   with Tailscale's 1280-byte tunnel MTU.
 - **NAT traversal**: DISCO ping/pong/CallMeMaybe, STUN (IPv4 and IPv6, symmetric-NAT detection),
-  and DERP relay fallback. Traffic uses DERP until DISCO proves a direct path, as in Tailscale.
+  and DERP relay fallback. MicroLink can also accept Tailscale UDP peer-relay offers
+  (CallMeMaybeVia) over IPv4. It prefers direct paths, then a verified UDP relay, then DERP.
 - **Sockets over the tunnel**: a UDP API and an outbound TCP API that are bound to the VPN address.
 - **Ethernet** (internal EMAC or SPI modules such as the W5500) as well as WiFi; the LAN address of
   whichever interface is up is advertised for direct paths.
