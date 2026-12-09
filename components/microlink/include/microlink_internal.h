@@ -547,6 +547,7 @@ struct microlink_s {
     int disco_sock4;                    /* UDP socket for DISCO + direct WG */
     int disco_sock6;                    /* IPv6 UDP socket (-1 if unavailable) */
     int stun_sock;                      /* UDP socket for STUN */
+    uint32_t relay_epoch;               /* Invalidates UDP relay paths on rebind */
     uint16_t disco_local_port;          /* Bound port for disco_sock4 */
 
     /* Coordination socket (owned exclusively by coord task) */
@@ -728,6 +729,7 @@ bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip);
  * this rather than touching peers[] or WireGuard state itself. */
 esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip);
 void ml_wg_mgr_update_transport(microlink_t *ml);
+void ml_wg_mgr_invalidate_relays(microlink_t *ml);
 
 /* ml_stun.c */
 esp_err_t ml_stun_resolve_servers(microlink_t *ml);

@@ -787,6 +787,7 @@ esp_err_t microlink_rebind(microlink_t *ml) {
      * select() cycle complete (50ms timeout). Only THEN close the old FDs.
      * Closing a socket while another thread has it in select() deadlocks
      * on lwIP's global socket lock. */
+    ml_wg_mgr_invalidate_relays(ml);
     int old_disco = ml->disco_sock4;
     int old_stun = ml->stun_sock;
     int old_stun6 = ml->stun_sock6;
