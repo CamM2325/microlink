@@ -177,8 +177,9 @@ echo "ok: $RECEIVED of 20 pings answered by $VPN_IP"
 log "Direct path to a multi-homed client"
 # Until here QEMU and the client are on separate Docker networks (relay only).
 # Packets to the client's first address are dropped, so only the second one
-# works, while the client answers from the first.
-docker exec "$P-ts" iptables -I INPUT -p udp --dport 41641 -d "$TS_IP1" -j DROP
+# works, while the client answers from the first. iptables-nft: the image's
+# default iptables needs a kernel module that GitHub's runners do not have.
+docker exec "$P-ts" iptables-nft -I INPUT -p udp --dport 41641 -d "$TS_IP1" -j DROP
 docker network connect "$P" "$P-qemu"
 DIRECT=0
 for _ in $(seq 90); do
@@ -188,7 +189,7 @@ for _ in $(seq 90); do
     sleep 1
 done
 docker network disconnect "$P" "$P-qemu"
-docker exec "$P-ts" iptables -D INPUT -p udp --dport 41641 -d "$TS_IP1" -j DROP
+docker exec "$P-ts" iptables-nft -D INPUT -p udp --dport 41641 -d "$TS_IP1" -j DROP
 if [ "$DIRECT" != 1 ]; then
     echo "FAIL: the device found no direct path to $TS_IP2 (answers come from $TS_IP1)"
     grep -aiE "pong|direct" "$OUT/qemu.log" | tail -20
