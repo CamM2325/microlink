@@ -220,7 +220,7 @@ static void wireguard_hmac(uint8_t *digest, const uint8_t *key, size_t key_len, 
 		wireguard_blake2s_ctx tctx;
 		wireguard_blake2s_init(&tctx, WIREGUARD_HASH_LEN, NULL, 0);
 		wireguard_blake2s_update(&tctx, key, key_len);
-		wireguard_blake2s_final(&tctx, tk);
+		wireguard_blake2s_final(&tctx, tk); // also wipes tctx
 		key = tk;
 		key_len = WIREGUARD_HASH_LEN;
 	}
@@ -252,6 +252,9 @@ static void wireguard_hmac(uint8_t *digest, const uint8_t *key, size_t key_len, 
 	wireguard_blake2s_update(&ctx, k_opad, WIREGUARD_BLAKE2S_BLOCK_SIZE); // start with outer pad
 	wireguard_blake2s_update(&ctx, digest, WIREGUARD_HASH_LEN); // then results of 1st hash
 	wireguard_blake2s_final(&ctx, digest); // finish up 2nd pass
+	crypto_zero(k_ipad, sizeof(k_ipad));
+	crypto_zero(k_opad, sizeof(k_opad));
+	crypto_zero(tk, sizeof(tk));
 }
 
 static void wireguard_kdf1(uint8_t *tau1, const uint8_t *chaining_key, const uint8_t *data, size_t data_len) {
@@ -473,6 +476,7 @@ void wireguard_start_session(struct wireguard_peer *peer, bool initiator) {
 	handshake->local_index = 0;
 	handshake->valid = false;
 
+	peer->last_session_millis = new_keypair.keypair_millis ? new_keypair.keypair_millis : 1;
 	add_new_keypair(peer, &new_keypair);
 	// The keys now live only in the peer's keypair slots
 	crypto_zero(&new_keypair, sizeof(new_keypair));
@@ -994,7 +998,7 @@ bool wireguard_base64_decode(const char *str, uint8_t *out, size_t *outlen) {
 			// This is '=' padding at end of string - decrease the number of bytes to write
 			bits = 0;
 			byte_count--;
-			if (byte_count < 0) {
+			if (byte_count < 1) { // at most two '=' per block
 				// Too much padding!
 				result = false;
 				break;

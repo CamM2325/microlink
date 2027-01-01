@@ -474,6 +474,40 @@ static void test_unauthenticated_packet_changes_nothing(void) {
 	CHECK(device_endpoint_is(&SERVER_ADDR, SERVER_PORT));
 }
 
+static bool all_zero(const void *mem, size_t len) {
+	const uint8_t *p = mem;
+	while (len--) if (*p++) return false;
+	return true;
+}
+
+static void device_idles(uint32_t seconds) {
+	while (seconds--) {
+		clock_ms += 1000;
+		wireguardif_periodic(&device_side.netif);
+	}
+}
+
+/* WireGuard paper, section 6.3: with no new session, all key material is gone
+ * after 3 x REJECT_AFTER_TIME and the endpoint is the configured one again. */
+static void test_keys_are_wiped_without_new_session(void) {
+	struct wireguard_peer *peer = server_on_device();
+	REQUIRE(peer->curr_keypair.valid);
+	server_sends_data();
+	deliver(&device_side, server_side.wire, server_side.wire_len, &ROAMED_ADDR, ROAMED_PORT);
+	REQUIRE(device_endpoint_is(&ROAMED_ADDR, ROAMED_PORT));
+
+	device_idles(REJECT_AFTER_TIME + 1);
+	CHECK(all_zero(&peer->curr_keypair, sizeof(peer->curr_keypair)));
+	CHECK(all_zero(&peer->prev_keypair, sizeof(peer->prev_keypair)));
+	CHECK(all_zero(&peer->next_keypair, sizeof(peer->next_keypair)));
+	CHECK(device_endpoint_is(&ROAMED_ADDR, ROAMED_PORT));
+
+	device_idles(2 * REJECT_AFTER_TIME);
+	CHECK(peer->last_session_millis == 0);
+	CHECK(all_zero(&peer->handshake, sizeof(peer->handshake)));
+	CHECK(device_endpoint_is(&SERVER_ADDR, SERVER_PORT));
+}
+
 int main(void) {
 	IP_ADDR4(&DEVICE_ADDR, 192, 168, 1, 10);
 	IP_ADDR4(&SERVER_ADDR, 203, 0, 113, 5);
@@ -485,6 +519,7 @@ int main(void) {
 	test_fresh_packet_still_roams();
 	test_replayed_keepalive_changes_nothing();
 	test_unauthenticated_packet_changes_nothing();
+	test_keys_are_wiped_without_new_session();
 
 	wireguardif_shutdown(&device_side.netif);
 	wireguardif_free(&device_side.netif);

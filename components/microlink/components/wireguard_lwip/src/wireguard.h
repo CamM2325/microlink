@@ -193,6 +193,8 @@ struct wireguard_peer {
 	uint32_t last_initiation_rx;
 	// The last time we sent an initiation message to this peer
 	uint32_t last_initiation_tx;
+	// Start of the latest session; 0 once its state has been wiped (section 6.3)
+	uint32_t last_session_millis;
 
 	// last_tx and last_rx of data packets
 	uint32_t last_tx;

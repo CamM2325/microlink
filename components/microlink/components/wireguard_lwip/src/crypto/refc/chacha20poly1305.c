@@ -100,6 +100,7 @@ void chacha20poly1305_encrypt(uint8_t *dst, const uint8_t *src, size_t src_len, 
 	poly1305_finish(&poly1305_state, dst + src_len);
 
 	// Make sure we leave nothing sensitive on the stack
+	crypto_zero(&poly1305_state, sizeof(poly1305_state));
 	crypto_zero(&chacha20_state, sizeof(chacha20_state));
 	crypto_zero(&block, sizeof(block));
 }
@@ -157,6 +158,11 @@ bool chacha20poly1305_decrypt(uint8_t *dst, const uint8_t *src, size_t src_len, 
 			chacha20(&chacha20_state, dst, src, dst_len);
 			result = true;
 		}
+
+		crypto_zero(&poly1305_state, sizeof(poly1305_state));
+		crypto_zero(&chacha20_state, sizeof(chacha20_state));
+		crypto_zero(block, sizeof(block));
+		crypto_zero(mac, sizeof(mac));
 	}
 	return result;
 }

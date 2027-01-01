@@ -646,7 +646,7 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 	struct pbuf *pbuf;
 	bool dest_ok = false;
 	uint32_t now;
-	uint16_t header_len = 0xFFFF;
+	uint32_t header_len = UINT32_MAX; // 32 bits: an IPv6 length can exceed 65535 - 40
 	uint32_t idx = data_hdr->receiver;
 
 	keypair = get_peer_keypair_for_idx(peer, idx);
@@ -703,7 +703,7 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 						if (ver == 6 && pbuf->len >= IP6_HLEN) {
 							const struct ip6_hdr *ip6hdr = (const struct ip6_hdr *)pbuf->payload;
 							ip_addr_copy_from_ip6_packed(src_ip, ip6hdr->src);
-							header_len = (uint16_t)(IP6_HLEN + IP6H_PLEN(ip6hdr));
+							header_len = (uint32_t)IP6_HLEN + IP6H_PLEN(ip6hdr);
 							have_src = true;
 						}
 #endif /* LWIP_IPV6 */
@@ -1385,10 +1385,17 @@ static bool should_destroy_current_keypair(struct wireguard_peer *peer) {
 
 static bool should_reset_peer(struct wireguard_peer *peer) {
 	bool result = false;
-	if (peer->curr_keypair.valid && (wireguard_expired(peer->curr_keypair.keypair_millis, REJECT_AFTER_TIME * 3))) {
+	// Not based on curr_keypair: that one is destroyed after REJECT_AFTER_TIME
+	if (peer->last_session_millis != 0 && wireguard_expired(peer->last_session_millis, REJECT_AFTER_TIME * 3)) {
 		result = true;
 	}
 	return result;
+}
+
+static void destroy_expired_keypair(struct wireguard_keypair *keypair) {
+	if (keypair->valid && wireguard_expired(keypair->keypair_millis, REJECT_AFTER_TIME)) {
+		keypair_destroy(keypair);
+	}
 }
 
 // Keepalive / rekey / expiry work for one peer, shared by the tcpip_thread
@@ -1405,16 +1412,25 @@ static bool wireguardif_service_peer(struct wireguard_device *device, struct wir
 		keypair_destroy(&peer->next_keypair);
 		keypair_destroy(&peer->curr_keypair);
 		keypair_destroy(&peer->prev_keypair);
-		// TODO: Also destroy handshake?
+		// A handshake still waiting for its answer keeps its state; an abandoned one is wiped
+		if (!peer->handshake.valid || wireguard_expired(peer->last_initiation_tx, REKEY_TIMEOUT)) {
+			crypto_zero(&peer->handshake, sizeof(peer->handshake));
+		}
+		peer->last_session_millis = 0;
 
-		// Revert back to default IP/port if these were altered
-		peer->ip = peer->connect_ip;
-		peer->port = peer->connect_port;
+		// Revert back to default IP/port if these were altered. Without a
+		// configured endpoint, keep the learned one.
+		if (!ip_addr_isany(&peer->connect_ip) && peer->connect_port != 0) {
+			peer->ip = peer->connect_ip;
+			peer->port = peer->connect_port;
+		}
 	}
 	if (should_destroy_current_keypair(peer)) {
 		// Destroy current keypair
 		keypair_destroy(&peer->curr_keypair);
 	}
+	destroy_expired_keypair(&peer->prev_keypair);
+	destroy_expired_keypair(&peer->next_keypair);
 	keepalive = should_send_keepalive(peer);
 	initiate = should_send_initiation(peer);
 	wg_state_unlock();
@@ -1622,6 +1638,7 @@ err_t wireguardif_init(struct netif *netif) {
 	} else {
 		result = ERR_ARG;
 	}
+	crypto_zero(private_key, sizeof(private_key));
 	return result;
 }
 

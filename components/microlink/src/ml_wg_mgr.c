@@ -679,6 +679,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     /* Initialize WireGuard netif */
     netif->state = &wg_init;
     err_t err = wireguardif_init(netif);
+    mbedtls_platform_zeroize(privkey_b64, sizeof(privkey_b64));
     if (err != ERR_OK) {
         ESP_LOGE(TAG, "wireguardif_init failed: %d", err);
         free(netif);

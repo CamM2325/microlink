@@ -14,6 +14,7 @@
 //#include "strobe_config.h"
 // STROBE header replacement
 #include <string.h>
+#include "../../crypto.h"
 #define X25519_WBITS 32
 #define X25519_SUPPORT_SIGN 0
 #define X25519_MEMCPY_PARAMS 1
@@ -263,7 +264,11 @@ static void x25519_core(fe xs[5], const uint8_t scalar[X25519_BYTES], const uint
 
 int x25519(uint8_t out[X25519_BYTES], const uint8_t scalar[X25519_BYTES], const uint8_t x1[X25519_BYTES], int clamp) {
     fe xs[5];
-    x25519_core(xs,scalar,x1,clamp);
+    /* RFC 7748 section 5: ignore the top bit of the u-coordinate */
+    fe u;
+    memcpy(u, x1, sizeof(u));
+    ((uint8_t *)u)[X25519_BYTES-1] &= 0x7F;
+    x25519_core(xs,scalar,(const uint8_t *)u,clamp);
 
     /* Precomputed inversion chain */
     limb_t *x2 = xs[0], *z2=xs[1], *z3=xs[3];
@@ -316,6 +321,7 @@ int x25519(uint8_t out[X25519_BYTES], const uint8_t scalar[X25519_BYTES], const 
     mul((limb_t *)out, x2, z3, NLIMBS);
     int ret = canon((limb_t*)out);
 #endif
+    crypto_zero(xs, sizeof(xs));
     if (clamp) return ret;
     else return 0;
 }

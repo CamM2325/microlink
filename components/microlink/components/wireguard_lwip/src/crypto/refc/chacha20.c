@@ -99,8 +99,8 @@ static inline void INNER_BLOCK(uint32_t *block) {
 //	state += working_state
 //	return serialize(state)
 // end
-static void chacha20_block(struct chacha20_ctx *ctx, uint8_t *stream) {
-	uint32_t working_state[16];
+// working_state is the caller's, so that it can wipe it once per message
+static void chacha20_block(struct chacha20_ctx *ctx, uint8_t *stream, uint32_t working_state[16]) {
 	int i;
 
 	for (i = 0; i < 16; ++i) {
@@ -116,17 +116,20 @@ static void chacha20_block(struct chacha20_ctx *ctx, uint8_t *stream) {
 
 void chacha20(struct chacha20_ctx *ctx, uint8_t *out, const uint8_t *in, uint32_t len) {
 	uint8_t output[CHACHA20_BLOCK_SIZE];
+	uint32_t working_state[16];
 	int i;
 
 	if (len) {
 		for (;;) {
-			chacha20_block(ctx, output);
+			chacha20_block(ctx, output, working_state);
 			// Word 12 is a block counter
 			ctx->state[12] = PLUSONE(ctx->state[12]);
 			if (len <= 64) {
 				for (i = 0;i < len;++i) {
 					out[i] = in[i] ^ output[i];
 			    }
+				crypto_zero(working_state, sizeof(working_state));
+				crypto_zero(output, sizeof(output));
 			    return;
 			}
 			for (i = 0;i < 64;++i) {
@@ -199,4 +202,5 @@ void hchacha20(uint8_t *out, const uint8_t *nonce, const uint8_t *key) {
 	U32TO8_LITTLE(out + 20, state[13]);
 	U32TO8_LITTLE(out + 24, state[14]);
 	U32TO8_LITTLE(out + 28, state[15]);
+	crypto_zero(state, sizeof(state));
 }

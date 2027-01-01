@@ -99,16 +99,13 @@ static const uint8_t DH_SHARED[32] = {
 
 static void test_x25519(void)
 {
-    uint8_t out[32], u[32];
+    uint8_t out[32];
 
     CHECK(x25519(out, X_SCALAR1, X_U1, 1) == 0 && memcmp(out, X_OUT1, 32) == 0,
           "x25519: RFC 7748 5.2 vector 1");
 
-    /* RFC 7748 says to ignore the top bit of u; this implementation does not
-     * (see x25519.h), so the caller masks it, as WireGuard keys never set it. */
-    memcpy(u, X_U2, 32);
-    u[31] &= 0x7f;
-    CHECK(x25519(out, X_SCALAR2, u, 1) == 0 && memcmp(out, X_OUT2, 32) == 0,
+    /* This u has its top bit set, which must be ignored */
+    CHECK(x25519(out, X_SCALAR2, X_U2, 1) == 0 && memcmp(out, X_OUT2, 32) == 0,
           "x25519: RFC 7748 5.2 vector 2");
 
     /* 5.2 iterated: k = X25519(k, u), u = old k, starting from k = u = 9 */

@@ -70,6 +70,10 @@ static void blake2s_compress(blake2s_ctx *ctx, int last)
 
 	for( i = 0; i < 8; ++i )
 		ctx->h[i] ^= v[i] ^ v[i + 8];
+
+	// Both hold key material when hashing keys
+	crypto_zero(v, sizeof(v));
+	crypto_zero(m, sizeof(m));
 }
 
 // Initialize the hashing context "ctx" with optional key "key".
@@ -121,7 +125,7 @@ void blake2s_update(blake2s_ctx *ctx,
 }
 
 // Generate the message digest (size given in init).
-//      Result placed in "out".
+//      Result placed in "out". Wipes "ctx": init it again to reuse it.
 void blake2s_final(blake2s_ctx *ctx, void *out)
 {
 	size_t i;
@@ -139,6 +143,7 @@ void blake2s_final(blake2s_ctx *ctx, void *out)
 		((uint8_t *) out)[i] =
 		(ctx->h[i >> 2] >> (8 * (i & 3))) & 0xFF;
 	}
+	crypto_zero(ctx, sizeof(*ctx));
 }
 
 // Convenience function for all-in-one computation.
