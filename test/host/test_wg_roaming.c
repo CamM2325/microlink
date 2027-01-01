@@ -210,7 +210,11 @@ static void side_up(struct side *s, u16_t listen_port) {
 	init.listen_port = listen_port;
 	s->netif.state = &init;
 	REQUIRE(wireguardif_init(&s->netif) == ERR_OK);
-	s->dev = s->netif.state;
+	s->dev = wireguardif_get_device(&s->netif);
+	REQUIRE(s->dev != NULL);
+	/* ESP-IDF takes netif->state for an esp_netif_t and reads through it on
+	 * every link change (issue #48), so the device must not be there. */
+	CHECK(s->netif.state == NULL);
 	s->netif.input = tunnel_input;
 	wireguardif_set_udp_output(&s->netif, capture_udp, s);
 }

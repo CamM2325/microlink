@@ -215,6 +215,8 @@ typedef void (*wireguard_ip_note_fn)(void *ctx, const uint8_t *pkt, size_t len);
 struct wireguard_device {
 	// Maybe have a "Device private" member to abstract these?
 	struct netif *netif;
+	// Next entry in wireguardif.c's device list (see wireguardif_get_device)
+	struct wireguard_device *next;
 	struct udp_pcb *udp_pcb;
 
 	uint8_t public_key[WIREGUARD_PUBLIC_KEY_LEN];

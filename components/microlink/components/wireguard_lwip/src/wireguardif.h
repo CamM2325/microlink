@@ -161,10 +161,20 @@ err_t wireguardif_connect_derp(struct netif *netif, u8_t peer_index);
 // MUST be called before netif_remove/mem_free to prevent use-after-free in wireguardif_tmr
 void wireguardif_shutdown(struct netif *netif);
 
+struct wireguard_device;
+// The WireGuard device of a netif set up with wireguardif_init(), or NULL.
+// Use this instead of netif->state, which is NULL after wireguardif_init():
+// ESP-IDF takes the state of every lwIP netif for its own esp_netif_t (unless
+// PPP or bridge support is enabled), and ESP-IDF 6.1 dereferences it on each
+// link or status change.
+struct wireguard_device *wireguardif_get_device(const struct netif *netif);
+// Detaches the device from the netif without freeing it and returns it.
+struct wireguard_device *wireguardif_take_device(struct netif *netif);
+
 // Release the WireGuard device behind the netif (the struct wireguard_device
 // that wireguardif_init allocated: private key, peers, keypairs, handshake
 // state). Cancels the timer, removes the device's own UDP PCB if it has one,
-// zeroes the key material and frees it; netif->state becomes NULL.
+// zeroes the key material and frees it; wireguardif_get_device() then returns NULL.
 // Call on the tcpip thread (or with the core lock held), after the netif has
 // been removed and before the netif itself is freed. Safe to call twice.
 void wireguardif_free(struct netif *netif);

@@ -366,10 +366,9 @@ static void wg_netif_bring_up_in_tcpip(void *arg) {
         if (netif_add_ip6_address(ctx->netif, &a, &i) == ERR_OK && i >= 0) {
             /* Set the state directly: netif_ip6_addr_set_state() runs the
              * netif callbacks, and ESP-IDF's (esp_netif_internal_nd6_cb)
-             * takes netif->state for an esp_netif_t, which on this netif is
-             * the WireGuard device (crash). The address is static (infinite
-             * lifetime) and DAD is pointless on the tunnel, so lwIP never
-             * changes this state again. */
+             * expects an esp_netif_t, which this netif does not have. The
+             * address is static (infinite lifetime) and DAD is pointless on
+             * the tunnel, so lwIP never changes this state again. */
             ctx->netif->ip6_addr_state[i] = IP6_ADDR_PREFERRED;
             ml_nat66_attach(ctx->netif, ctx->ip6addr);
         }
@@ -504,9 +503,8 @@ static void wg_teardown_interface(microlink_t *ml) {
  * Magicsock mode never arms the device timer and has no device PCB, so no
  * tcpip_thread work is needed. */
 static void wg_free_unlinked_device(struct netif *netif) {
-    struct wireguard_device *device = (struct wireguard_device *)netif->state;
+    struct wireguard_device *device = wireguardif_take_device(netif);
     if (!device) return;
-    netif->state = NULL;
     mbedtls_platform_zeroize(device, sizeof(*device));
     mem_free(device);
 }
@@ -726,7 +724,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
 
     /* Verify WG device public key matches our expected key */
     {
-        struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+        struct wireguard_device *dev = wireguardif_get_device(netif);
         if (dev) {
             bool match = (memcmp(dev->public_key, ml->wg_public_key, 32) == 0);
             ESP_LOGI(TAG, "WG device pubkey: %02x%02x%02x%02x... %s ml->wg_public_key",
@@ -948,8 +946,8 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
          * WireGuard session (e.g. expired or long-gone nodes), so stale
          * entries can't lock out live devices. */
         if (idx < 0 && update->online_valid && update->online) {
-            struct wireguard_device *dev = ml->wg_netif ?
-                (struct wireguard_device *)((struct netif *)ml->wg_netif)->state : NULL;
+            struct wireguard_device *dev = 
+                wireguardif_get_device((struct netif *)ml->wg_netif);
             for (int i = 0; i < ML_MAX_PEERS; i++) {
                 ml_peer_t *c = &ml->peers[i];
                 if (!c->active || c->online) continue;
@@ -1084,7 +1082,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             wg_peer_sync_ip6(ml, p);
 
             /* Verify the WG internal peer key matches what we passed */
-            struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+            struct wireguard_device *dev = wireguardif_get_device(netif);
             if (dev && wg_peer_idx < WIREGUARD_MAX_PEERS) {
                 struct wireguard_peer *wp = &dev->peers[wg_peer_idx];
                 bool key_match = (memcmp(wp->public_key, p->public_key, 32) == 0);
@@ -1786,7 +1784,7 @@ static void disco_apply_direct_path(microlink_t *ml, ml_peer_t *p, bool switched
      * answers DISCO but not WG gets an initiation every ~3 s
      * forever. Only kick when wireguard_lwip isn't already
      * retrying, and at most once per REKEY_ATTEMPT_TIME. */
-    struct wireguard_device *dev = (struct wireguard_device *)netif->state;
+    struct wireguard_device *dev = wireguardif_get_device(netif);
     bool retrying = dev && p->wg_peer_index < WIREGUARD_MAX_PEERS &&
                     dev->peers[p->wg_peer_index].active;
     if (!retrying && (p->last_hs_kick_ms == 0 ||
@@ -2118,7 +2116,7 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     }
 
     struct netif *netif = (struct netif *)ml->wg_netif;
-    void *device = netif->state;
+    void *device = wireguardif_get_device(netif);
     if (!device) {
         free(pkt->data);
         return;
