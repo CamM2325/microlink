@@ -135,13 +135,16 @@ static void coord_set_rcv_timeout(microlink_t *ml, uint32_t ms) {
     ml_setsockopt(ml->coord_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 }
 
-/* Single read from the coord transport (recv() semantics), waiting up to
- * ml->coord_st.rcv_timeout_ms. With CONFIG_ML_CTRL_TLS the Noise byte stream
- * runs inside TLS records; timeouts still surface as -1/EAGAIN via the TLS
- * BIO. Returns -1/ECANCELED once shutdown has been requested. */
-static int coord_raw_recv(microlink_t *ml, uint8_t *buf, size_t len) {
-    uint64_t start_ms = ml_get_time_ms();
-    for (;;) {
+/* Single read from the coord transport (recv() semantics), waiting until
+ * deadline_ms (0 uses the configured receive timeout). With CONFIG_ML_CTRL_TLS
+ * the Noise byte stream runs inside TLS records; timeouts still surface as
+ * -1/EAGAIN via the TLS BIO. Returns -1/ECANCELED on shutdown. */
+static int coord_raw_recv(microlink_t *ml, uint8_t *buf, size_t len,
+                          uint64_t deadline_ms) {
+    if (deadline_ms == 0) {
+        deadline_ms = ml_get_time_ms() + ml->coord_st.rcv_timeout_ms;
+    }
+    do {
         uint64_t try_ms = ml_get_time_ms();
 #ifdef CONFIG_ML_CTRL_TLS
         int n = ml_coord_tls_recv(ml, buf, len);
@@ -154,14 +157,13 @@ static int coord_raw_recv(microlink_t *ml, uint8_t *buf, size_t len) {
             return -1;
         }
         uint64_t now = ml_get_time_ms();
-        if (now - start_ms >= ml->coord_st.rcv_timeout_ms) {
-            errno = EAGAIN;
-            return -1;
-        }
+        if (now >= deadline_ms) break;
         if (now - try_ms < 5) {
             vTaskDelay(pdMS_TO_TICKS(10));  /* recv didn't block: don't spin */
         }
-    }
+    } while (ml_get_time_ms() < deadline_ms);
+    errno = EAGAIN;
+    return -1;
 }
 
 /* Close the coord connection (TLS session first, then the socket) */
@@ -229,7 +231,7 @@ static int coord_recv_ex(microlink_t *ml, uint8_t *buf, size_t len, bool must_co
     uint64_t start_ms = ml_get_time_ms();
     uint64_t progress_ms = start_ms;
     while (recvd < len) {
-        int n = coord_raw_recv(ml, buf + recvd, len - recvd);
+        int n = coord_raw_recv(ml, buf + recvd, len - recvd, 0);
         if (n == 0) {
             /* Orderly close. recv() leaves errno alone here, and a stale
              * EAGAIN would make callers read this as "no data yet". */
@@ -531,6 +533,41 @@ static int complete_proactive_frames(microlink_t *ml, uint8_t **buf, int *len) {
     }
 }
 
+/* Return the bytes read and the header length separately: the last read
+ * can also contain binary Noise bytes which must stay in the buffer. */
+static int coord_recv_upgrade(microlink_t *ml, uint8_t *buf, size_t cap,
+                              size_t *header_len) {
+    const char status[] = "HTTP/1.1 101 ";
+    uint64_t deadline_ms = ml_get_time_ms() + ml->coord_st.rcv_timeout_ms;
+    size_t total = 0;
+    while (total < cap) {
+        int n = coord_raw_recv(ml, buf + total, cap - total, deadline_ms);
+        if (n <= 0) {
+            if (n == 0) errno = ECONNRESET;
+            return -1;
+        }
+        if (ml_get_time_ms() >= deadline_ms) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+
+        /* A terminator may start in the preceding read. */
+        size_t i = total >= 3 ? total - 3 : 0;
+        total += n;
+        for (; i + 4 <= total; i++) {
+            if (memcmp(buf + i, "\r\n\r\n", 4) != 0) continue;
+            if (i < sizeof(status) - 1 || memcmp(buf, status, sizeof(status) - 1) != 0) {
+                errno = EPROTO;
+                return -1;
+            }
+            *header_len = i + 4;
+            return (int)total;
+        }
+    }
+    errno = EMSGSIZE;
+    return -1;
+}
+
 static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     int64_t t_noise_start = esp_timer_get_time();
     /* A challenge belongs to one connection: never answer a previous one. */
@@ -601,34 +638,16 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
     uint8_t *resp = ml_psram_malloc(2048);
     if (!resp) return -1;
 
-    int total = coord_raw_recv(ml, resp, 2047);
-    if (total <= 0) {
-        ESP_LOGE(TAG, "Handshake recv failed: %d (errno=%d)", total, errno);
+    size_t header_len;
+    int total = coord_recv_upgrade(ml, resp, 2048, &header_len);
+    if (total < 0) {
+        ESP_LOGE(TAG, "Noise upgrade response failed: errno=%d", errno);
         free(resp);
         return -1;
     }
-    resp[total] = '\0';
 
-    ESP_LOGI(TAG, "HTTP response received: %d bytes", total);
-
-    /* Verify 101 Switching Protocols (status line only, not anywhere in the body) */
-    if (strncmp((char *)resp, "HTTP/1.1 101", 12) != 0) {
-        ESP_LOGE(TAG, "Noise upgrade rejected: %.200s", resp);
-        free(resp);
-        return -1;
-    }
-    ESP_LOGI(TAG, "HTTP 101 received, looking for Noise msg2...");
-
-    /* Find end of HTTP headers */
-    uint8_t *body_start = (uint8_t *)strstr((char *)resp, "\r\n\r\n");
-    if (!body_start) {
-        ESP_LOGE(TAG, "No header terminator found");
-        free(resp);
-        return -1;
-    }
-    body_start += 4; /* Skip past \r\n\r\n */
-
-    int body_len = total - (body_start - resp);
+    uint8_t *body_start = resp + header_len;
+    int body_len = total - (int)header_len;
     ESP_LOGI(TAG, "Body after HTTP headers: %d bytes", body_len);
 
     /* Copy entire body to working buffer (may contain msg2 + extra frames) */
@@ -639,10 +658,12 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
         /* The 3-byte header read below may write into this buffer even when
          * body_len is 1-2 bytes; never allocate less than it may receive. */
         body_buf = ml_psram_malloc(body_len < 512 ? 512 : body_len);
-        if (body_buf) {
-            memcpy(body_buf, body_start, body_len);
-            body_buf_len = body_len;
+        if (!body_buf) {
+            free(resp);
+            return -1;
         }
+        memcpy(body_buf, body_start, body_len);
+        body_buf_len = body_len;
     }
     free(resp);
 
@@ -732,9 +753,11 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
         /* Fast path: proactive frames were in the initial recv buffer */
         ESP_LOGI(TAG, "Found %d bytes of extra data after msg2 (proactive frames)", extra_len);
         extra_data = ml_psram_malloc(extra_len);
-        if (extra_data) {
-            memcpy(extra_data, body_buf + msg2_total, extra_len);
+        if (!extra_data) {
+            free(body_buf);
+            return -1;
         }
+        memcpy(extra_data, body_buf + msg2_total, extra_len);
     } else {
         /* Slow path: proactive frames arrive in subsequent TCP segments.
          * Set a short recv timeout and read them from the socket.
@@ -745,7 +768,7 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
 
         extra_data = ml_psram_malloc(1024);
         if (extra_data) {
-            int n = coord_raw_recv(ml, extra_data, 1024);
+            int n = coord_raw_recv(ml, extra_data, 1024, 0);
             if (n > 0) {
                 extra_len = n;
                 ESP_LOGI(TAG, "Read %d bytes of proactive frames from socket", extra_len);
