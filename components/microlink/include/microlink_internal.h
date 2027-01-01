@@ -119,6 +119,8 @@ extern "C" {
  * fallback used before the first DERPMap arrives (ml_derp.c's ml_derp_connect
  * uses the real per-region host from the parsed DERPMap once available). */
 #define ML_DERP_REGION          CONFIG_ML_DERP_REGION
+
+#define ML_NVS_NAMESPACE        "microlink"
 #define ML_DERP_HOST            "derp9e.tailscale.com"
 #define ML_DERP_PORT            443
 
@@ -603,6 +605,8 @@ struct microlink_s {
     uint8_t derp_region_count;
     uint32_t wg_netif_ip;           /* Address set on the WG netif (wg_mgr only) */
     uint16_t derp_home_region;      /* Our PreferredDERP region */
+    uint16_t derp_pref_region;      /* Region we choose: set by the app or measured (0 = neither) */
+    bool derp_measured;             /* Latency measured on this network */
 
     /* Key expiry (parsed from MapResponse self-node) */
     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
@@ -741,7 +745,17 @@ esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip);
 void ml_wg_mgr_update_transport(microlink_t *ml);
 void ml_wg_mgr_invalidate_relays(microlink_t *ml);
 
+/* ml_netcheck.c (coord task) */
+void ml_netcheck_init(microlink_t *ml);
+/** The region to report as PreferredDERP. */
+uint16_t ml_derp_preferred_region(const microlink_t *ml);
+/** Measure the regions if that is still to be done and set derp_home_region.
+ *  Returns true if the preferred region changed. Takes up to ~1.5 s. */
+bool ml_netcheck_run(microlink_t *ml);
+
 /* ml_stun.c */
+#define ML_STUN_REQUEST_MAX 40
+size_t ml_stun_build_request(uint8_t *out, uint8_t *txid_out);
 esp_err_t ml_stun_resolve_servers(microlink_t *ml);
 esp_err_t ml_stun_send_probe(microlink_t *ml, const char *server, uint16_t port);
 esp_err_t ml_stun_send_probe_to(microlink_t *ml, uint32_t server_ip, uint16_t port);

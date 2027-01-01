@@ -98,6 +98,10 @@ add_executable(test_nat66 test_nat66.c ${ML_SRC}/src/ml_nat66.c)
 target_include_directories(test_nat66 PRIVATE ${ML_SRC}/include)
 add_test(NAME nat66 COMMAND test_nat66)
 
+add_executable(test_region_pick test_region_pick.c)
+target_include_directories(test_region_pick PRIVATE ${ML_SRC}/src)
+add_test(NAME region_pick COMMAND test_region_pick)
+
 # Packet filter (tailnet ACL enforcement). Needs cJSON: ESP-IDF's copy by
 # default, or pass -DCJSON_DIR=<dir containing cJSON.c/cJSON.h>.
 if(NOT CJSON_DIR AND DEFINED ENV{IDF_PATH})

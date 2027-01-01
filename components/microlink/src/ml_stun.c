@@ -40,7 +40,7 @@ static const char STUN_SOFTWARE[] = "tailnode";
 #define STUN_SOFTWARE_LEN   8
 
 /* Full request: 20 header + 12 SOFTWARE attr + 8 FINGERPRINT attr = 40 bytes */
-#define STUN_REQUEST_SIZE   40
+#define STUN_REQUEST_SIZE   ML_STUN_REQUEST_MAX
 
 /* Attribute sizes */
 #define STUN_ATTR_SOFTWARE_TOTAL    (4 + STUN_SOFTWARE_LEN)  /* 12 */
@@ -68,7 +68,7 @@ static uint32_t stun_fingerprint(const uint8_t *data, size_t len) {
  * STUN Request Builder (Tailscale-compatible: SOFTWARE + FINGERPRINT)
  * ========================================================================== */
 
-static size_t build_stun_request(uint8_t *out, uint8_t *txid_out) {
+size_t ml_stun_build_request(uint8_t *out, uint8_t *txid_out) {
     size_t pos = 0;
 
     /* Message Type: Binding Request (0x0001) */
@@ -288,7 +288,7 @@ esp_err_t ml_stun_send_probe(microlink_t *ml, const char *server, uint16_t port)
 
     /* Build Tailscale-compatible STUN request */
     uint8_t request[STUN_REQUEST_SIZE];
-    size_t req_len = build_stun_request(request, txid);
+    size_t req_len = ml_stun_build_request(request, txid);
     if (res->ai_family == AF_INET6)
         txid_v6_valid = true;
     else
@@ -335,7 +335,7 @@ esp_err_t ml_stun_send_probe_to(microlink_t *ml, uint32_t server_ip, uint16_t po
 
     /* Build Tailscale-compatible STUN request */
     uint8_t request[STUN_REQUEST_SIZE];
-    size_t req_len = build_stun_request(request, txid_v4);
+    size_t req_len = ml_stun_build_request(request, txid_v4);
     txid_v4_valid = true;
 
     /* Send */
@@ -510,7 +510,7 @@ esp_err_t ml_stun_send_probe_ipv6(microlink_t *ml, const uint8_t *server_ip6, ui
 
     /* Build Tailscale-compatible STUN request (separate txid from IPv4) */
     uint8_t request[STUN_REQUEST_SIZE];
-    size_t req_len = build_stun_request(request, txid_v6);
+    size_t req_len = ml_stun_build_request(request, txid_v6);
     txid_v6_valid = true;
 
     int n = ml_sendto(ml->stun_sock6, request, req_len, 0,

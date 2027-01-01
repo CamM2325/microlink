@@ -1091,7 +1091,7 @@ static void add_hostinfo(microlink_t *ml, cJSON *root) {
 
     cJSON *netinfo = cJSON_CreateObject();
     if (netinfo) {
-        cJSON_AddNumberToObject(netinfo, "PreferredDERP", ML_DERP_REGION);
+        cJSON_AddNumberToObject(netinfo, "PreferredDERP", ml_derp_preferred_region(ml));
         if (ml->stun_nat_checked) {
             cJSON_AddBoolToObject(netinfo, "MappingVariesByDestIP", ml->nat_mapping_varies);
         }
@@ -2903,8 +2903,9 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
  *
  * Uses H2 stream 7. Response body is discarded (only HTTP status matters).
  * Returns 0 on success, -1 on send failure. */
-static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
-    if (ml->stun_public_ip == 0 && !ml->stun_has_ipv6) {
+/* force: also without STUN results, to report a new PreferredDERP */
+static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise, bool force) {
+    if (!force && ml->stun_public_ip == 0 && !ml->stun_has_ipv6) {
         ESP_LOGD(TAG, "No STUN endpoints yet, skipping endpoint update");
         return 0;  /* Nothing to send */
     }
@@ -3205,7 +3206,7 @@ void ml_coord_task(void *arg) {
             state = COORD_FETCH_PEERS;
             break;
 
-        case COORD_FETCH_PEERS:
+        case COORD_FETCH_PEERS: {
             ESP_LOGI(TAG, "Fetching peers...");
             if (ml->config.streaming_map_fetch) {
                 /* headscale-based controllers such as ZTL do not respond to
@@ -3248,6 +3249,12 @@ void ml_coord_task(void *arg) {
 
             xEventGroupSetBits(ml->events, ML_EVT_COORD_REGISTERED);
 
+            /* Before DERP connects: it uses derp_home_region */
+            bool region_changed = ml_netcheck_run(ml);
+            if (region_changed && ml->derp.connected) {
+                xEventGroupSetBits(ml->events, ML_EVT_DERP_RECONNECT);
+            }
+
             /* Signal DERP I/O task to connect (connection now owned by I/O task) */
             if (!ml->derp.connected) {
                 xEventGroupSetBits(ml->events, ML_EVT_DERP_CONNECT_REQ);
@@ -3271,8 +3278,8 @@ void ml_coord_task(void *arg) {
 
             /* Send initial endpoint update if STUN already completed.
              * (STUN runs concurrently and may have results by now.) */
-            if (ml->stun_public_ip != 0 || ml->stun_has_ipv6) {
-                do_send_endpoint_update(ml, &noise);
+            if (region_changed || ml->stun_public_ip != 0 || ml->stun_has_ipv6) {
+                do_send_endpoint_update(ml, &noise, region_changed);
             }
 
             /* Send initial HTTP/2 PING immediately to keep connection active
@@ -3299,6 +3306,7 @@ void ml_coord_task(void *arg) {
                 ml->state_cb(ml, ML_STATE_CONNECTED, ml->state_cb_data);
             }
             break;
+        }
 
         case COORD_LONG_POLL:
             {
@@ -3385,7 +3393,7 @@ void ml_coord_task(void *arg) {
                         /* Send endpoint update to control plane immediately.
                          * With Version >= 68, Stream=true MapRequests have endpoints
                          * IGNORED, so we need this separate Stream=false request. */
-                        do_send_endpoint_update(ml, &noise);
+                        do_send_endpoint_update(ml, &noise, false);
                     }
                     free(stun_pkt.data);
                 }

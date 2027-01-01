@@ -66,8 +66,8 @@ control plane over TLS (PR #22).
   reports `AUTH_FAILED`); disable key expiry for it in the admin console.
 - No Tailscale SSH, Taildrop, MagicDNS server or HTTPS certificates.
   (`microlink_resolve()` looks a peer name up in the local peer list.)
-- The DERP home region is set by hand (`CONFIG_ML_DERP_REGION`, default 9 = Dallas); there is
-  no latency-based region selection.
+- The home DERP region is picked by latency, except over the cellular AT socket bridge (no UDP), which uses
+  `CONFIG_ML_DERP_REGION` (default 9 = Dallas).
 - Peer table size is `CONFIG_ML_MAX_PEERS` (default 16, max 64). On a larger tailnet, extra peers
   are not tracked; use the priority peer or the allowlist to make sure the ones you need are.
 
@@ -102,9 +102,6 @@ cp sdkconfig.credentials.example sdkconfig.credentials
 `sdkconfig.credentials` is applied like `sdkconfig.defaults`: only when `sdkconfig` is created.
 After editing it, delete `sdkconfig` (or run `idf.py fullclean`). Credentials end up **in the
 firmware image**, so don't share built binaries.
-
-If you are not in North America, set **MicroLink V2 Configuration → Preferred DERP region** to
-your nearest region (region IDs are in the boot log and in `tailscale netcheck`).
 
 ```bash
 idf.py build flash monitor
@@ -231,7 +228,8 @@ override the Kconfig defaults at runtime.
 | Option | Default | Notes |
 |---|---|---|
 | `ML_MAX_PEERS` | 16 | Peers tracked (and WireGuard tunnels), 1–64. |
-| `ML_DERP_REGION` | 9 | Home DERP region advertised to the control plane. |
+| `ML_DERP_AUTO_REGION` | y | Measure the DERP regions and use the fastest as home region. `microlink_config_t.derp_region` overrides it. |
+| `ML_DERP_REGION` | 9 | Home DERP region until measured, or with `ML_DERP_AUTO_REGION` off. |
 | `ML_IPN_VERSION` | empty | Tailscale version to report. Without one, the admin console calls the device "too old" for some actions. |
 | `ML_DERP_VERIFY_CERT` | y | Verify DERP TLS certificates against the ESP-IDF CA bundle. |
 | `ML_PRIORITY_PEER_IP` | "" | Same as `priority_peer_ip`. |
@@ -486,7 +484,7 @@ paths, control-plane PINGs every 5 s), so the device is never fully idle while c
 |---|---|
 | `AUTH_FAILED` state / registration refused | Auth key expired or single-use; the log shows the server's error. |
 | `Control plane health: …` warnings | Messages from the control server, e.g. an expired node key. Re-authorise the device or use a new key. |
-| Connected but unreachable, high latency | Wrong DERP region: set `CONFIG_ML_DERP_REGION`. Symmetric NAT (logged at boot) prevents direct paths. |
+| Connected but unreachable, high latency | Distant DERP region: check the `ml_netcheck` line in the log, or set `derp_region`. Symmetric NAT (logged at boot) prevents direct paths. |
 | Peers missing | Peer table full (`Peer table full` in the log): raise `ML_MAX_PEERS` or set a priority peer. |
 | `TLS handshake failed` / certificate not accepted | Private CA on a self-hosted DERP/HTTPS server (see Custom control servers). |
 | Map response truncated or out of memory | Raise the H2/JSON buffer sizes or enable PSRAM. |

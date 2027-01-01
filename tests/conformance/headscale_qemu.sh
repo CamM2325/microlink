@@ -158,6 +158,12 @@ if [ -z "$VPN_IP" ]; then
 fi
 echo "device connected as $VPN_IP"
 
+if ! grep -a "ml_netcheck: Home DERP region" "$OUT/qemu.log"; then
+    echo "FAIL: the device did not pick a home DERP region by latency"
+    grep -a "ml_netcheck" "$OUT/qemu.log" || true
+    exit 1
+fi
+
 log "Ping the device through the tunnel"
 docker exec "$P-ts" ping -c 20 -i 0.5 -W 3 "$VPN_IP" | tee "$OUT/ping.log" || true
 RECEIVED=$(awk '/packets transmitted/ {print $4}' "$OUT/ping.log")

@@ -75,6 +75,10 @@ typedef struct {
      * Tailscale's default. NULL = CONFIG_ML_ADVERTISE_ROUTES. The string
      * must stay valid until microlink_init() returns. */
     const char *advertise_routes;
+
+    /* Home DERP (relay) region ID, e.g. 4 = Frankfurt. 0 = pick the fastest
+     * one (CONFIG_ML_DERP_AUTO_REGION), or CONFIG_ML_DERP_REGION. */
+    uint16_t derp_region;
 } microlink_config_t;
 
 /* Peer info (read-only snapshot) */
