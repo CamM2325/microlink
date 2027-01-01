@@ -946,7 +946,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
          * WireGuard session (e.g. expired or long-gone nodes), so stale
          * entries can't lock out live devices. */
         if (idx < 0 && update->online_valid && update->online) {
-            struct wireguard_device *dev = 
+            struct wireguard_device *dev =
                 wireguardif_get_device((struct netif *)ml->wg_netif);
             for (int i = 0; i < ML_MAX_PEERS; i++) {
                 ml_peer_t *c = &ml->peers[i];
@@ -1474,8 +1474,8 @@ static void disco_build_pong(microlink_t *ml, int peer_idx,
  *
  * SECURITY: every destination gets its own ping (own txid), like Tailscale.
  * A PONG's outer UDP source is not authenticated, so process_disco_pong()
- * only accepts a direct path if the PONG returns from the exact address that
- * txid was sent to. Sharing one txid across destinations let an on-path
+ * takes the path from the address that txid was sent to, never from the
+ * packet. Sharing one txid across destinations let an on-path
  * attacker re-send a captured PONG from its own address and become the
  * peer's "direct path". */
 static void disco_ping_round(microlink_t *ml, int peer_idx, bool force) {
@@ -1795,7 +1795,7 @@ static void disco_apply_direct_path(microlink_t *ml, ml_peer_t *p, bool switched
     }
 }
 
-/* A direct pong from exactly the address its probe was sent to. Each
+/* A direct pong; ip:port is the address its probe was sent to. Each
  * destination has its own txid (see disco_ping_round), so a peer answering on
  * two addresses produces two matching pongs per round; the old code let the
  * last one win and flipped best_ip (and forced a handshake) every heartbeat.
@@ -1874,15 +1874,17 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
             continue;
         }
 
-        /* The outer UDP source of a PONG is NOT authenticated: only treat it as
-         * proof of a direct path if it came back from exactly the address this
-         * txid was sent to. */
-        bool path_ok = !pkt->via_derp && pending_probes[i].dest_ip != 0 &&
-                       pkt->src_ip == pending_probes[i].dest_ip &&
-                       pkt->src_port == pending_probes[i].dest_port;
-        if (!pkt->via_derp && !path_ok) {
-            ESP_LOGW(TAG, "DISCO PONG for %s from an address we did not ping, ignoring", p->hostname);
-            continue;
+        /* The outer UDP source of a PONG is NOT authenticated, so it is never
+         * used as a path. The txid is: it was sent to one address only, so a
+         * PONG carrying it proves that *that* address reaches the peer. The
+         * source may differ: a multi-homed peer can answer from its other
+         * interface (issue #59). Same rule as tailscaled's
+         * handlePongConnLocked. */
+        uint32_t path_ip = pending_probes[i].dest_ip;
+        uint16_t path_port = pending_probes[i].dest_port;
+        bool path_ok = !pkt->via_derp && path_ip != 0;
+        if (path_ok && (pkt->src_ip != path_ip || pkt->src_port != path_port)) {
+            ESP_LOGD(TAG, "DISCO PONG for %s came from another address than we pinged", p->hostname);
         }
 
         ESP_LOGD(TAG, "DISCO PONG from %s: RTT=%lu ms (via %s)",
@@ -1894,9 +1896,9 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
         pending_probes[i].active = false;
         matched = true;
 
-        /* Direct reply from the pinged address: candidate best path */
+        /* Direct reply: the pinged address is a candidate best path */
         if (path_ok) {
-            disco_handle_direct_pong(ml, peer_idx, round, pkt->src_ip, pkt->src_port,
+            disco_handle_direct_pong(ml, peer_idx, round, path_ip, path_port,
                                      (uint32_t)rtt_ms, now);
         }
         break;
