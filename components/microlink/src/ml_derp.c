@@ -243,6 +243,10 @@ static int derp_tls_write_all(microlink_t *ml, const uint8_t *data, size_t len) 
             ESP_LOGE(TAG, "TLS write failed: -0x%04x", -ret);
             return -1;
         }
+        if (ret == 0) {
+            ESP_LOGE(TAG, "TLS write made no progress");
+            return -1;
+        }
         written += ret;
         retries = 0;
     }
@@ -1021,7 +1025,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
 
     /* HTTP Upgrade: GET /derp with Upgrade: DERP header */
     char upgrade_req[256];
-    snprintf(upgrade_req, sizeof(upgrade_req),
+    int req_len = snprintf(upgrade_req, sizeof(upgrade_req),
              "GET /derp HTTP/1.1\r\n"
              "Host: %s\r\n"
              "Connection: Upgrade\r\n"
@@ -1029,8 +1033,12 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
              "\r\n",
              derp_host);
 
-    ret = mbedtls_ssl_write(&ml->derp.ssl, (const uint8_t *)upgrade_req, strlen(upgrade_req));
-    if (ret < 0) {
+    if (req_len < 0 || (size_t)req_len >= sizeof(upgrade_req)) {
+        ESP_LOGE(TAG, "Invalid HTTP upgrade request length: %d", req_len);
+        derp_tls_abort(ml, sock);
+        return ESP_FAIL;
+    }
+    if (derp_tls_write_all(ml, (const uint8_t *)upgrade_req, req_len) < 0) {
         ESP_LOGE(TAG, "Failed to send HTTP upgrade");
         derp_tls_abort(ml, sock);
         return ESP_FAIL;
