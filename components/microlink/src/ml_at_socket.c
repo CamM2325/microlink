@@ -79,6 +79,7 @@ _Static_assert(LWIP_SOCKET_OFFSET >= ML_AT_SOCK_FD_BASE + ML_AT_SOCK_MAX,
 #define AT_DATA_BUF_SIZE    4096    /* Data response buffer — room for 1460 data + headers */
 #define UART_NUM            UART_NUM_1
 #define AT_TIMEOUT_MS       5000
+#define AT_SEND_RETRY_MS    200     /* pause before asking a busy modem again */
 #define AT_LONG_TIMEOUT_MS  15000
 #define DNS_TIMEOUT_MS      20000   /* DNS can be slow over cellular */
 #define RX_RING_SIZE        8192    /* Per-socket RX ring buffer — 8KB for throughput */
@@ -978,6 +979,45 @@ int ml_at_connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
     return -1;
 }
 
+/* Send an AT+CIPSEND command and wait for the '>' that asks for the data.
+ * Caller holds the UART lock. If the modem refuses, its answer is logged. */
+static bool at_wait_prompt(const char *cmd, int link_num)
+{
+    char resp[256];
+    int resp_len = 0;
+    memset(resp, 0, sizeof(resp));
+    uart_flush_input(UART_NUM);
+    if (!at_write_cmd(cmd)) return false;
+
+    int64_t start = esp_timer_get_time();
+    while ((esp_timer_get_time() - start) < (int64_t)AT_TIMEOUT_MS * 1000) {
+        if (resp_len >= (int)sizeof(resp) - 1) break;   /* full: no zero-length spin */
+        int n = uart_read_bytes(UART_NUM, (uint8_t *)(resp + resp_len),
+                                sizeof(resp) - resp_len - 1, pdMS_TO_TICKS(50));
+        if (n > 0) {
+            resp_len += n;
+            resp[resp_len] = '\0';
+            if (strchr(resp, '>')) return true;
+            if (strstr(resp, "ERROR")) break;
+        }
+    }
+    process_urcs_in_response(resp);     /* e.g. +IPCLOSE */
+    for (int i = 0; i < resp_len; i++) {
+        if (resp[i] < ' ' || resp[i] > '~') resp[i] = ' ';
+    }
+    ESP_LOGW(TAG, "link %d: no '>' prompt, modem answered \"%.100s\"", link_num, resp);
+    return false;
+}
+
+/* Does the modem still have this link open? Caller holds the UART lock. */
+static bool at_link_is_open(int link_num)
+{
+    char resp[768], want[24];
+    at_cmd("AT+CIPOPEN?", resp, sizeof(resp), AT_TIMEOUT_MS);
+    snprintf(want, sizeof(want), "+CIPOPEN: %d,\"", link_num);
+    return strstr(resp, want) != NULL;
+}
+
 ssize_t ml_at_send(int fd, const void *buf, size_t len, int flags)
 {
     ml_at_sock_t *s = fd_to_sock(fd);
@@ -986,6 +1026,7 @@ ssize_t ml_at_send(int fd, const void *buf, size_t len, int flags)
 
     const uint8_t *data = (const uint8_t *)buf;
     size_t total_sent = 0;
+    int64_t deadline_us = esp_timer_get_time() + (int64_t)s->send_timeout_ms * 1000;
 
     while (total_sent < len) {
         size_t chunk = len - total_sent;
@@ -1002,45 +1043,26 @@ ssize_t ml_at_send(int fd, const void *buf, size_t len, int flags)
             return -1;
         }
 
-        /* Send the command and wait for '>' prompt */
-        char resp[256];
-        uart_flush_input(UART_NUM);
-        char cmd_buf[128];
-        snprintf(cmd_buf, sizeof(cmd_buf), "%s\r\n", cmd);
-        uart_write_bytes(UART_NUM, cmd_buf, strlen(cmd_buf));
-
-        /* Wait for '>' prompt */
-        int resp_len = 0;
-        int64_t start = esp_timer_get_time();
-        memset(resp, 0, sizeof(resp));
-        bool got_prompt = false;
-        while ((esp_timer_get_time() - start) < (int64_t)AT_TIMEOUT_MS * 1000) {
-            if (resp_len >= (int)sizeof(resp) - 1) break;   /* full: no zero-length spin */
-            int n = uart_read_bytes(UART_NUM,
-                                     (uint8_t *)(resp + resp_len),
-                                     sizeof(resp) - resp_len - 1,
-                                     pdMS_TO_TICKS(50));
-            if (n > 0) {
-                resp_len += n;
-                resp[resp_len] = '\0';
-                if (strchr(resp, '>')) {
-                    got_prompt = true;
-                    break;
-                }
-                if (strstr(resp, "ERROR")) break;
-            }
-        }
-
-        if (!got_prompt) {
+        /* The modem can refuse for a moment although the link is fine. Giving
+         * up at once would cost the whole session: TLS and Noise cannot skip a
+         * record. Retry until the send timeout, letting receivers in between. */
+        if (!at_wait_prompt(cmd, s->link_num)) {
+            bool open = !s->closed_by_remote && at_link_is_open(s->link_num);
             AT_UNLOCK();
-            ESP_LOGW(TAG, "send: no '>' prompt for link %d", s->link_num);
+            if (open && esp_timer_get_time() < deadline_us) {
+                vTaskDelay(pdMS_TO_TICKS(AT_SEND_RETRY_MS));
+                continue;
+            }
+            if (!open) ESP_LOGW(TAG, "send: link %d is closed", s->link_num);
             if (total_sent > 0) return total_sent;
-            errno = EIO;
+            errno = open ? EAGAIN : ECONNRESET;     /* EAGAIN: send timeout, nothing sent */
             return -1;
         }
 
-        /* Send the raw data */
-        int sent = at_send_raw(data + total_sent, chunk, s->send_timeout_ms);
+        /* Send the raw data. The modem has agreed to take it, so wait for its
+         * OK even with a short send timeout: not seeing it ends the session. */
+        int sent = at_send_raw(data + total_sent, chunk,
+                               s->send_timeout_ms > AT_TIMEOUT_MS ? s->send_timeout_ms : AT_TIMEOUT_MS);
         AT_UNLOCK();
 
         if (sent < 0) {
@@ -1051,6 +1073,7 @@ ssize_t ml_at_send(int fd, const void *buf, size_t len, int flags)
         }
 
         total_sent += chunk;
+        deadline_us = esp_timer_get_time() + (int64_t)s->send_timeout_ms * 1000;
     }
 
     return total_sent;
@@ -1207,34 +1230,8 @@ ssize_t ml_at_sendto(int fd, const void *buf, size_t len, int flags,
         return -1;
     }
 
-    /* Send command and wait for '>' */
-    char resp[256];
-    uart_flush_input(UART_NUM);
-    char cmd_buf[256];
-    snprintf(cmd_buf, sizeof(cmd_buf), "%s\r\n", cmd);
-    uart_write_bytes(UART_NUM, cmd_buf, strlen(cmd_buf));
-
-    int resp_len = 0;
-    int64_t start = esp_timer_get_time();
-    memset(resp, 0, sizeof(resp));
-    bool got_prompt = false;
-    while ((esp_timer_get_time() - start) < (int64_t)AT_TIMEOUT_MS * 1000) {
-        if (resp_len >= (int)sizeof(resp) - 1) break;   /* full: no zero-length spin */
-        int n = uart_read_bytes(UART_NUM,
-                                 (uint8_t *)(resp + resp_len),
-                                 sizeof(resp) - resp_len - 1,
-                                 pdMS_TO_TICKS(50));
-        if (n > 0) {
-            resp_len += n;
-            resp[resp_len] = '\0';
-            if (strchr(resp, '>')) { got_prompt = true; break; }
-            if (strstr(resp, "ERROR")) break;
-        }
-    }
-
-    if (!got_prompt) {
+    if (!at_wait_prompt(cmd, s->link_num)) {
         AT_UNLOCK();
-        ESP_LOGW(TAG, "sendto: no '>' prompt for link %d", s->link_num);
         errno = EIO;
         return -1;
     }
