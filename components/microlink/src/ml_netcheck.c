@@ -13,6 +13,7 @@
 #include "nvs.h"
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
+#include <stdio.h>
 #include <string.h>
 
 static const char *TAG = "ml_netcheck";
@@ -21,7 +22,7 @@ static const char *TAG = "ml_netcheck";
 /* lwIP queues only a few datagrams per socket, so replies are read between
  * the probes instead of after all of them */
 #define PROBE_GAP_MS        15
-#define PROBE_WAIT_MS       600
+#define PROBE_WAIT_MS       1000    /* after the last probe; less if all have answered */
 #define SECOND_ROUND        4       /* fastest regions measured again */
 
 typedef struct {
@@ -104,10 +105,12 @@ static uint16_t measure(microlink_t *ml, uint16_t current) {
         return 0;
     }
 
-    int n = ml->derp_region_count, answered = 0;
+    int n = ml->derp_region_count, probed = 0, answered = 0;
     for (int i = 0; i < n && !ml_shutdown_requested(ml); i++) {
         nc->rtt[i].region_id = ml->derp_regions[i].region_id;
-        if (region_addr(&ml->derp_regions[i], &nc->probe[i].addr)) send_probe(nc, n, i, sock);
+        if (!region_addr(&ml->derp_regions[i], &nc->probe[i].addr)) continue;
+        probed++;
+        send_probe(nc, n, i, sock);
     }
     read_replies(nc, n, sock, PROBE_WAIT_MS);
 
@@ -132,11 +135,21 @@ static uint16_t measure(microlink_t *ml, uint16_t current) {
     read_replies(nc, n, sock, PROBE_WAIT_MS / 2);
     close(sock);
 
+    char line[ML_MAX_DERP_REGIONS * 14];
+    size_t pos = 0;
+    line[0] = '\0';
+    for (int i = 0; i < n && pos < sizeof(line); i++) {
+        if (nc->rtt[i].rtt_us == 0) continue;
+        pos += snprintf(line + pos, sizeof(line) - pos, " %s=%lu", ml->derp_regions[i].code,
+                        (unsigned long)(nc->rtt[i].rtt_us / 1000));
+    }
+    ESP_LOGI(TAG, "DERP latency in ms (%d of %d regions answered):%s", answered, probed, line);
+
     uint16_t region = ml_region_pick(nc->rtt, n, current);
     for (int i = 0; i < n; i++) {
         if (region && nc->rtt[i].region_id == region) {
-            ESP_LOGI(TAG, "Home DERP region %u (%s), measured %lu ms; %d of %d regions answered",
-                     region, ml->derp_regions[i].code, (unsigned long)(nc->rtt[i].rtt_us / 1000), answered, n);
+            ESP_LOGI(TAG, "Home DERP region %u (%s), measured %lu ms", region, ml->derp_regions[i].code,
+                     (unsigned long)(nc->rtt[i].rtt_us / 1000));
         }
     }
     free(nc);
