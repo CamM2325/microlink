@@ -684,6 +684,15 @@ uint32_t ml_tasks_alive(const microlink_t *ml);
  *  network timeout. */
 bool ml_shutdown_requested(const microlink_t *ml);
 
+/** Sleep for up to ms milliseconds, returning true immediately if shutdown is
+ *  requested so backoff loops exit promptly during microlink_stop(). */
+static inline bool ml_sleep_interruptible(microlink_t *ml, uint32_t ms) {
+    if (!ml || !ml->events) return true;
+    EventBits_t bits = xEventGroupWaitBits(ml->events, ML_EVT_SHUTDOWN_REQUEST,
+                                           pdFALSE, pdFALSE, pdMS_TO_TICKS(ms));
+    return (bits & ML_EVT_SHUTDOWN_REQUEST) != 0;
+}
+
 /** Terminate the calling worker task: clears its task handle and liveness bit,
  *  then deletes the task. Never returns. The context must not be touched after
  *  this call; clearing the bit is what allows microlink_destroy() to free it. */
@@ -938,6 +947,12 @@ static inline ssize_t ml_read_sock(int fd, void *buf, size_t len) {
 #define ml_write_sock   write
 #define ml_read_sock    read
 #endif /* CONFIG_ML_ENABLE_CELLULAR */
+
+/* Interruptible TCP connect helper (shared by coord and DERP tasks) */
+#include <sys/socket.h>
+int ml_connect_interruptible(microlink_t *ml, int sock,
+                             const struct sockaddr *addr, socklen_t addrlen,
+                             uint32_t timeout_ms);
 
 /* PSRAM allocation helper */
 static inline void *ml_psram_malloc(size_t size) {
