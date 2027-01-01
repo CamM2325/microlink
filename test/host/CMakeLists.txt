@@ -32,6 +32,11 @@ target_include_directories(test_at_validate PRIVATE ${ML_SRC}/include)
 enable_testing()
 add_test(NAME wg_filter COMMAND test_wg_filter)
 
+add_executable(test_peer_relay test_peer_relay.c ${ML_SRC}/src/ml_peer_relay.c ${WG_SRC}/wireguard-filter.c)
+target_include_directories(test_peer_relay PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}/include ${ML_SRC}/src ${WG_SRC} ${LWIP_INCLUDE_DIR})
+add_test(NAME peer_relay COMMAND test_peer_relay)
+
 # Endpoint roaming on the receive path: two real wireguardif instances wired
 # back to back (replayed packets and cookie replies must not move the endpoint).
 add_executable(test_wg_roaming test_wg_roaming.c

@@ -381,6 +381,8 @@ static void test_nacl_box(void)
           "nacl: shared_get (miss) != firstkey");
     CHECK(nacl_box_shared_get(k2, BOB_PK, ALICE_SK) == 0 && memcmp(k2, BOX_FIRSTKEY, 32) == 0,
           "nacl: shared_get (hit) != firstkey");
+    static const uint8_t low_order[32] = {1};
+    CHECK(nacl_box_shared_get(k2, low_order, ALICE_SK) != 0, "nacl: low-order public key accepted");
     nacl_box_shared_cache_wipe();
     CHECK(nacl_box_shared_get(k2, BOB_PK, ALICE_SK) == 0 && memcmp(k2, BOX_FIRSTKEY, 32) == 0,
           "nacl: shared_get after wipe != firstkey");

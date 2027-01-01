@@ -22,6 +22,7 @@
 #ifdef CONFIG_ML_ZERO_COPY_WG
 
 #include "microlink_internal.h"
+#include "ml_peer_relay.h"
 #include "esp_log.h"
 #include "lwip/udp.h"
 #include "lwip/pbuf.h"
@@ -68,14 +69,22 @@ static void zc_pcb_recv_cb(void *arg, struct udp_pcb *pcb,
         return;
     }
 
-    uint8_t *data = (uint8_t *)p->payload;
+    uint8_t prefix[ML_RELAY_GENEVE_LEN];
+    size_t prefix_len = sizeof(prefix);
+    const uint8_t *data = p->payload;
+    if (p->len < sizeof(prefix)) {
+        prefix_len = pbuf_copy_partial(p, prefix, sizeof(prefix), 0);
+        data = prefix;
+    }
     size_t len = p->tot_len;
 
     /* Classify packet */
-    bool is_disco = (len >= 62 && memcmp(data, DISCO_MAGIC, 6) == 0);
+    ml_relay_frame_t relay = ml_relay_decode_header(data, prefix_len, NULL);
+    bool is_disco = relay == ML_RELAY_FRAME_CONTROL || relay == ML_RELAY_FRAME_DISCO ||
+                    (prefix_len >= 6 && len >= 62 && memcmp(data, DISCO_MAGIC, 6) == 0);
 
     bool is_stun = false;
-    if (!is_disco && len >= 20) {
+    if (!is_disco && prefix_len == sizeof(prefix) && len >= 20) {
         uint32_t cookie = ((uint32_t)data[4] << 24) | ((uint32_t)data[5] << 16) |
                           ((uint32_t)data[6] << 8) | (uint32_t)data[7];
         is_stun = (cookie == STUN_MAGIC_COOKIE);
@@ -112,6 +121,25 @@ static void zc_pcb_recv_cb(void *arg, struct udp_pcb *pcb,
                 .via_derp = false,
             };
             if (xQueueSend(ml->stun_rx_queue, &pkt, 0) != pdTRUE) {
+                free(pkt_data);
+            }
+        }
+        pbuf_free(p);
+
+    } else if (relay == ML_RELAY_FRAME_WIREGUARD) {
+        /* The manager checks the relay tuple before handing the inner packet to WG. */
+        uint8_t *pkt_data = len <= ML_MAX_PACKET_SIZE + ML_RELAY_GENEVE_LEN ? malloc(len) : NULL;
+        if (pkt_data) {
+            pbuf_copy_partial(p, pkt_data, len, 0);
+            ml_rx_packet_t pkt = {
+                .data = pkt_data,
+                .len = len,
+                .src_ip = ntohl(ip_addr_get_ip4_u32(addr)),
+                .src_port = port,
+            };
+            if (xQueueSend(ml->wg_rx_queue, &pkt, 0) == pdTRUE) {
+                ml_wg_mgr_wake(ml);
+            } else {
                 free(pkt_data);
             }
         }

@@ -14,6 +14,7 @@
  */
 
 #include "microlink_internal.h"
+#include "ml_peer_relay.h"
 #include "esp_log.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
@@ -42,7 +43,10 @@ static pkt_type_t classify_packet(const uint8_t *data, size_t len) {
     if (len >= 62 && memcmp(data, DISCO_MAGIC, 6) == 0) {
         return PKT_DISCO;
     }
-    /* Everything else is WireGuard */
+    ml_relay_frame_t relay = ml_relay_decode_header(data, len, NULL);
+    if (relay == ML_RELAY_FRAME_CONTROL || relay == ML_RELAY_FRAME_DISCO) return PKT_DISCO;
+
+    /* Everything else is WireGuard, including Geneve-encapsulated traffic. */
     if (len >= 4) {
         return PKT_WIREGUARD;
     }
