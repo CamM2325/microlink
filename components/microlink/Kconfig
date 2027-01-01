@@ -73,6 +73,22 @@ menu "MicroLink V2 Configuration"
             Texas); 4 = Frankfurt, 14 = Amsterdam, 18 = Paris. The boot log
             lists all of them (`ml_coord: DERP region N (code): ...`).
 
+    config ML_DERP_PEER_REGIONS
+        bool "Reach peers in other DERP regions"
+        depends on SPIRAM
+        default y
+        help
+            A peer can be reached over DERP at its own home region. Without
+            this the device only talks to its own one, so a peer homed
+            elsewhere cannot be contacted until it contacts the device.
+
+            With it, a second DERP connection is opened to the peer's region
+            when there is something to send, and closed once there is a direct
+            path or nothing is relayed any more. There is one such connection
+            at a time. While it is open it takes about 8 KB of internal RAM
+            for its task, plus the TLS buffers. Not used on a board without a
+            working PSRAM chip.
+
     config ML_IPN_VERSION
         string "Tailscale version to report"
         default ""

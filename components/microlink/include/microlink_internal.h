@@ -70,6 +70,12 @@ extern "C" {
 #define ML_TASK_DERP_TX_PRIO    5
 #define ML_TASK_DERP_TX_CORE    0
 
+/* Second DERP connection (ml_derp2_t) */
+#define ML_TASK_DERP2_STACK     (8 * 1024)
+#define ML_TASK_DERP2_PRIO      4           /* below the home connection */
+#define ML_DERP2_MIN_INTERNAL   (48 * 1024) /* free internal RAM needed to dial */
+#define ML_DERP2_IDLE_MS        30000       /* relayed data keeps the connection open this long */
+
 #define ML_TASK_COORD_STACK     (12 * 1024)
 #define ML_TASK_COORD_PRIO      5
 #define ML_TASK_COORD_CORE      ML_TASK_APP_CORE
@@ -258,6 +264,7 @@ typedef struct {
 #define ML_TASK_BIT_DERP_TX         (1u << 1)
 #define ML_TASK_BIT_COORD           (1u << 2)
 #define ML_TASK_BIT_WG_MGR          (1u << 3)
+#define ML_TASK_BIT_DERP2           (1u << 4)   /* only while the second DERP connection exists */
 #define ML_TASK_BIT_ALL             (ML_TASK_BIT_NET_IO | ML_TASK_BIT_DERP_TX | \
                                      ML_TASK_BIT_COORD  | ML_TASK_BIT_WG_MGR)
 
@@ -362,6 +369,13 @@ typedef struct {
     } endpoints[ML_MAX_ENDPOINTS];
     int endpoint_count;
     uint16_t derp_region;
+#if CONFIG_ML_DERP_PEER_REGIONS
+    /* Second DERP connection (see ml_derp2_t) */
+    volatile uint16_t derp_route;   /* region its last relayed packet came through; 0 = none, or it left there */
+    volatile uint8_t derp2_want;    /* ML_DERP2_WANT_*: a packet found no open relay (set by any sender) */
+    uint8_t derp2_step;             /* dials that brought no direct path: back-off exponent */
+    uint64_t derp2_dial_ms;         /* last dial for this peer, or when it first wanted one */
+#endif
 
     /* DISCO state (rate limiting) */
     uint64_t last_ping_sent_ms;     /* Last DISCO ping we sent */
@@ -436,6 +450,7 @@ typedef struct {
 
 typedef struct {
     int sockfd;                     /* Raw TCP socket */
+    uint16_t region;                /* DERP region it goes to, 0 = never connected */
     mbedtls_ssl_context ssl;        /* TLS context (owned exclusively by DERP I/O task) */
     mbedtls_ssl_config ssl_conf;
 #if ML_TLS_LEGACY_RNG
@@ -445,6 +460,47 @@ typedef struct {
     bool connected;
     uint64_t last_recv_ms;          /* For keepalive watchdog */
 } ml_derp_conn_t;
+
+#if CONFIG_ML_DERP_PEER_REGIONS
+/* Second DERP connection, to the home region of peers homed elsewhere.
+ *
+ * A peer is reachable over DERP at its own home region. It also is at ours
+ * once it had something to send to us, but until then everything we send there
+ * ends at a relay that does not know it (PeerGone). The reference client
+ * connects to the peer's region on demand (magicsock derpWriteChanForRegion);
+ * here one such connection exists at a time.
+ *
+ * ml_derp_queue_send() picks the connection. When no open one reaches the
+ * peer, the packet is lost and derp2_want is set; derp2_service() on wg_mgr
+ * then decides which region to dial and when to close. The connection has its
+ * own task, which lives as long as it does. */
+#define ML_DERP2_WANT_LAZY      1       /* DISCO, keepalives: nobody is waiting */
+#define ML_DERP2_WANT_NOW       2       /* handshakes and data */
+
+typedef enum {
+    ML_DERP2_IDLE = 0,                  /* no connection, no task */
+    ML_DERP2_DIALING,                   /* packets can be queued already */
+    ML_DERP2_UP,
+    ML_DERP2_DONE,                      /* the task is finished, wg_mgr has not looked yet */
+} ml_derp2_state_t;
+
+typedef struct {
+    bool enabled;                       /* the board has PSRAM */
+    int state;                          /* ml_derp2_state_t, atomic. wg_mgr: IDLE -> DIALING, DONE -> IDLE; the task: the rest */
+    volatile bool close_req;            /* wg_mgr: finish */
+    ml_derp_conn_t conn;                /* the task's while it runs; conn.region is set before */
+    ml_derp_node_t node;                /* copied: coord rewrites derp_regions[] */
+    QueueHandle_t tx_queue;             /* created for the first dial */
+    uint64_t up_ms;                     /* 0 = this dial did not connect */
+    volatile uint32_t last_data_ms;     /* last relayed data, low 32 bits of ml_get_time_ms() */
+
+    /* wg_mgr only */
+    uint64_t last_service_ms;
+    uint64_t next_dial_ms;
+    uint8_t fail_step;
+    int next_contact;                   /* next peers[] index to introduce ourselves to */
+} ml_derp2_t;
+#endif
 
 /* ============================================================================
  * Control Plane TLS State (CONFIG_ML_CTRL_TLS)
@@ -544,6 +600,9 @@ struct microlink_s {
     /* DERP connection (owned exclusively by DERP I/O task after connect) */
     /* Connection setup by coord task, then handed to DERP I/O task */
     ml_derp_conn_t derp;
+#if CONFIG_ML_DERP_PEER_REGIONS
+    ml_derp2_t derp2;                   /* for peers homed in another region */
+#endif
 
     /* Sockets for net_io select() loop */
     int disco_sock4;                    /* UDP socket for DISCO + direct WG */
@@ -723,6 +782,12 @@ esp_err_t ml_derp_connect(microlink_t *ml);
 void ml_derp_disconnect(microlink_t *ml);
 esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len);
+
+#if CONFIG_ML_DERP_PEER_REGIONS
+/* Start connecting to a region (wg_mgr only, in state IDLE). */
+esp_err_t ml_derp2_dial(microlink_t *ml, uint16_t region);
+void ml_derp2_drain(ml_derp2_t *d);
+#endif
 
 /* ml_coord.c */
 void ml_coord_task(void *arg);
