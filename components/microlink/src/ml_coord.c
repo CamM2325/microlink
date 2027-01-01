@@ -2499,11 +2499,12 @@ static void lp_reset(microlink_t *ml) {
     memset(&ml->coord_st.lp, 0, sizeof(ml->coord_st.lp));
 }
 
-/* Grow *buf to hold at least need bytes: doubling from 8 KB, but never past
- * limit (limit >= need) so the last step doesn't overshoot to twice that. */
+/* Grow *buf to hold at least need bytes: doubling from 1 KB (a keepalive is a
+ * few dozen bytes), but never past limit (limit >= need) so the last step
+ * doesn't overshoot to twice that. */
 static bool lp_reserve(uint8_t **buf, size_t *cap, size_t need, size_t limit) {
     if (need <= *cap && *buf) return true;
-    size_t ncap = *cap ? *cap : 8192;
+    size_t ncap = *cap ? *cap : 1024;
     while (ncap < need) ncap *= 2;
     if (ncap > limit && need <= limit) ncap = limit;
     uint8_t *nb = ml_psram_malloc(ncap);
@@ -2515,6 +2516,16 @@ static bool lp_reserve(uint8_t **buf, size_t *cap, size_t need, size_t limit) {
     *buf = nb;
     *cap = ncap;
     return true;
+}
+
+/* Free a reassembly buffer once nothing is left in it. The long-poll is idle
+ * almost all the time, and lp_reserve() allocates again for the next frame, so
+ * don't hold on to whatever size the largest message needed. */
+static void lp_release_if_empty(uint8_t **buf, size_t *cap, size_t len) {
+    if (len > 0) return;
+    free(*buf);
+    *buf = NULL;
+    *cap = 0;
 }
 
 static void log_map_health(cJSON *root) {
@@ -2691,6 +2702,7 @@ static int lp_consume_h2(microlink_t *ml, ml_noise_state_t *noise, lp_h2_result_
         memmove(ml->coord_st.lp.h2, ml->coord_st.lp.h2 + pos, ml->coord_st.lp.h2_len - pos);
         ml->coord_st.lp.h2_len -= pos;
     }
+    lp_release_if_empty(&ml->coord_st.lp.h2, &ml->coord_st.lp.h2_cap, ml->coord_st.lp.h2_len);
     return 0;
 }
 
@@ -2717,6 +2729,7 @@ static int lp_drain_messages(microlink_t *ml) {
         memmove(ml->coord_st.lp.msg, ml->coord_st.lp.msg + mpos, ml->coord_st.lp.msg_len - mpos);
         ml->coord_st.lp.msg_len -= mpos;
     }
+    lp_release_if_empty(&ml->coord_st.lp.msg, &ml->coord_st.lp.msg_cap, ml->coord_st.lp.msg_len);
     return 0;
 }
 
@@ -2853,6 +2866,7 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
     /* The buffer grew to the netmap size; long-poll deltas are small, so
      * don't hold that block for the whole session. lp_reserve() grows it
      * again if a large delta arrives. */
+    lp_release_if_empty(&ml->coord_st.lp.msg, &ml->coord_st.lp.msg_cap, ml->coord_st.lp.msg_len);
     if (ml->coord_st.lp.msg_cap > 8192 && ml->coord_st.lp.msg_len < 8192) {
         uint8_t *nb = ml_psram_malloc(8192);
         if (nb) {
