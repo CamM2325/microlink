@@ -68,6 +68,16 @@ menu "MicroLink V2 Configuration"
             N (code): ...`, printed once the initial MapResponse is parsed) -
             e.g. 4 = Frankfurt, 14 = Amsterdam, 18 = Paris.
 
+    config ML_IPN_VERSION
+        string "Tailscale version to report"
+        default ""
+        help
+            Sent as Hostinfo.IPNVersion. Empty: not reported, and the Tailscale
+            admin console refuses version-dependent actions such as "Edit
+            machine IP" with "Device is too old". MicroLink speaks the protocol
+            of Tailscale 1.92, so "1.92.0" is the matching value. The console
+            may then also show update notices for that version.
+
     config ML_PRIORITY_PEER_IP
         string "Priority peer VPN IP"
         default ""

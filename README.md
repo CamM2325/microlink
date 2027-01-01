@@ -232,6 +232,7 @@ override the Kconfig defaults at runtime.
 |---|---|---|
 | `ML_MAX_PEERS` | 16 | Peers tracked (and WireGuard tunnels), 1–64. |
 | `ML_DERP_REGION` | 9 | Home DERP region advertised to the control plane. |
+| `ML_IPN_VERSION` | empty | Tailscale version to report. Without one, the admin console calls the device "too old" for some actions. |
 | `ML_DERP_VERIFY_CERT` | y | Verify DERP TLS certificates against the ESP-IDF CA bundle. |
 | `ML_PRIORITY_PEER_IP` | "" | Same as `priority_peer_ip`. |
 | `ML_NVS_MAX_PEERS` | 64 | Peers cached in NVS (92 bytes each). |

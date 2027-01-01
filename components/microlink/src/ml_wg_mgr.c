@@ -458,6 +458,27 @@ static void wg_netif_bring_up_in_tcpip(void *arg) {
     xSemaphoreGive(ctx->done);
 }
 
+/* Our tailnet address was changed while connected ("Edit machine IP" in the
+ * admin console): move the netif to it. lwIP rebinds UDP sockets bound to the
+ * old address and aborts such TCP connections. */
+static void wg_netif_set_ip_in_tcpip(void *arg) {
+    microlink_t *ml = (microlink_t *)arg;
+    struct netif *netif = (struct netif *)ml->wg_netif;
+    ip4_addr_t ip = { .addr = htonl(ml->vpn_ip) };
+    if (netif && ml->vpn_ip) netif_set_ipaddr(netif, &ip);
+}
+
+static void wg_apply_vpn_ip(microlink_t *ml) {
+    struct netif *netif = (struct netif *)ml->wg_netif;
+    uint32_t ip = ml->vpn_ip;
+    if (!netif || ip == 0 || ip == ml->wg_netif_ip) return;
+    if (tcpip_try_callback(wg_netif_set_ip_in_tcpip, ml) != ERR_OK) return;  /* next round */
+    char str[16];
+    microlink_ip_to_str(ip, str);
+    ESP_LOGI(TAG, "Tunnel address is now %s", str);
+    ml->wg_netif_ip = ip;
+}
+
 /* udp_new() (raw lwIP PCB allocation) has the same tcpip_thread-only
  * requirement - confirmed via the same CONFIG_LWIP_CHECK_THREAD_SAFETY
  * assertion once wg_netif_bring_up_in_tcpip() above stopped masking it.
@@ -802,6 +823,7 @@ static esp_err_t wg_init_interface(microlink_t *ml) {
     }
 #endif
 
+    ml->wg_netif_ip = htonl(ip4_addr_get_u32(netif_ip4_addr(netif)));
     ml->wg_netif = netif;
 
     /* Verify WG device public key matches our expected key */
@@ -2818,6 +2840,7 @@ void ml_wg_mgr_task(void *arg) {
     while (!(xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST)) {
         /* Process peer updates from coord task (and app-side requests) */
         process_peer_updates(ml);
+        wg_apply_vpn_ip(ml);
         relay_service(ml, ml_get_time_ms());
         cmm_sweep_step(ml);
 

@@ -1086,6 +1086,7 @@ static void add_hostinfo(microlink_t *ml, cJSON *root) {
     cJSON_AddStringToObject(hostinfo, "Hostname", dev_name);
     cJSON_AddStringToObject(hostinfo, "OS", ML_HOSTINFO_OS);
     cJSON_AddStringToObject(hostinfo, "OSVersion", "ESP-IDF");
+    if (CONFIG_ML_IPN_VERSION[0]) cJSON_AddStringToObject(hostinfo, "IPNVersion", CONFIG_ML_IPN_VERSION);
     cJSON_AddStringToObject(hostinfo, "GoArch", "arm");
 
     cJSON *netinfo = cJSON_CreateObject();
@@ -1884,6 +1885,24 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
     return count;
 }
 
+/* Our tailnet address from the self-node. Also later in a session: it changes
+ * with "Edit machine IP" in the admin console (wg_mgr then moves the netif). */
+static void update_vpn_ip(microlink_t *ml, cJSON *node) {
+    cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
+    if (!addresses) return;
+    if (addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
+
+    cJSON *first = cJSON_GetArrayItem(addresses, 0);
+    unsigned a, b, c, d;
+    if (!cJSON_IsString(first) || sscanf(first->valuestring, "%u.%u.%u.%u", &a, &b, &c, &d) != 4) return;
+    uint32_t ip = (a << 24) | (b << 16) | (c << 8) | d;
+    if (ip == ml->vpn_ip) return;
+    ml->vpn_ip = ip;
+    char ip_str[16];
+    microlink_ip_to_str(ip, ip_str);
+    ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
+}
+
 /* Ingest the self-node info (VPN IP / HomeDERP / KeyExpiry / Expired) from
  * a MapResponse. Shared parser called from both paths — the Stream=false
  * one-shot fetch and the streaming_map_fetch initial netmap (extracted from
@@ -1892,23 +1911,7 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
     cJSON *node = cJSON_GetObjectItem(map_json, "Node");
     if (!node) return;
 
-    /* Extract VPN IP if not already set */
-    if (ml->vpn_ip == 0) {
-        cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
-        if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
-        if (addresses && cJSON_GetArraySize(addresses) > 0) {
-            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
-            if (addr) {
-                unsigned a, b, c, d;
-                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                    ml->vpn_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                    char ip_str[16];
-                    microlink_ip_to_str(ml->vpn_ip, ip_str);
-                    ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
-                }
-            }
-        }
-    }
+    update_vpn_ip(ml, node);
     /* Parse self-node DERP region — try modern HomeDERP (int) first,
      * then fall back to legacy DERP string (format: "127.3.3.40:REGION") */
     cJSON *home_derp = cJSON_GetObjectItem(node, "HomeDERP");
@@ -2549,25 +2552,8 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
     ESP_LOGD(TAG, "Long-poll MapResponse update (%u bytes)", (unsigned)len);
     log_map_health(update_json);
 
-    /* Update VPN IP if present */
     cJSON *node = cJSON_GetObjectItem(update_json, "Node");
-    if (node) {
-        cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
-        if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
-        if (addresses && cJSON_GetArraySize(addresses) > 0) {
-            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
-            if (addr) {
-                unsigned a, b, c, d;
-                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                    uint32_t new_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                    if (new_ip != ml->vpn_ip) {
-                        ml->vpn_ip = new_ip;
-                        ESP_LOGI(TAG, "VPN IP updated via long-poll");
-                    }
-                }
-            }
-        }
-    }
+    if (node) update_vpn_ip(ml, node);
 
     parse_peers_from_map_response(ml, update_json);
     ml_filter_update_from_map(update_json);

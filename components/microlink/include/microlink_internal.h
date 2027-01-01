@@ -601,6 +601,7 @@ struct microlink_s {
     /* DERP map (parsed from MapResponse, owned by coord task) */
     ml_derp_region_t derp_regions[ML_MAX_DERP_REGIONS];
     uint8_t derp_region_count;
+    uint32_t wg_netif_ip;           /* Address set on the WG netif (wg_mgr only) */
     uint16_t derp_home_region;      /* Our PreferredDERP region */
 
     /* Key expiry (parsed from MapResponse self-node) */
