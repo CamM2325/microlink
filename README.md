@@ -501,7 +501,7 @@ cmake --build build-host && ctest --test-dir build-host --output-on-failure
 ```
 
 CI (GitHub Actions) runs the host tests with ASan/UBSan, builds the examples across ESP-IDF versions,
-and runs CodeQL and OpenSSF Scorecard. A conformance job boots `ethernet_connect` in Espressif's QEMU
+and runs CodeQL and OpenSSF Scorecard. A conformance job (ESP-IDF 5.5 and 6.1) boots `ethernet_connect` in Espressif's QEMU
 against a real Headscale and Tailscale client and pings it through the tunnel; run it locally with
 `tests/conformance/headscale_qemu.sh` (needs Docker and port 80). Contributions are welcome; please include how you tested
 (board, transport, control server).
@@ -529,6 +529,10 @@ reference), [WireGuard](https://www.wireguard.com/), [wireguard-lwip](https://gi
 - [@ViniciusDev26](https://github.com/ViniciusDev26) (Carlos Vinicius): small-buffer underflow and corruption fixes (#35)
 - [@Asimmimx](https://github.com/Asimmimx) (Asım Mirza Çiftler): ESP32-C3 / no-PSRAM support (#43)
 - [@fiedoruk](https://github.com/fiedoruk) (Tomasz Fiedoruk): replay and endpoint-roaming regression test (#46)
+- [@qqice](https://github.com/qqice): DERP and control-plane connection robustness (#53, #54, #55)
+- [@jfmyers9](https://github.com/jfmyers9): interruptible shutdown, `microlink_prepare_peer()` (#49, #50)
+- [@CraigBorrows](https://github.com/CraigBorrows): lower RAM use without PSRAM (#62)
+- [@LeslieLeung](https://github.com/LeslieLeung): Tailscale UDP peer relays (#57)
 - [@dj-oyu](https://github.com/dj-oyu): zero-copy WireGuard receive mode
 - [@GrieferPig](https://github.com/GrieferPig): early WireGuard peer-lookup fix (since replaced by longest-prefix routing)
 
