@@ -26,8 +26,12 @@
 #include "driver/spi_master.h"
 #include "microlink.h"
 
-#if ESP_IDF_VERSION_MAJOR >= 6
-#error "ethernet_connect needs ESP-IDF 5.x (ESP-IDF 6 moved the Ethernet PHY/MAC drivers to the component registry)"
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+#if CONFIG_EXAMPLE_ETH_OPENETH
+#include "esp_eth_mac_openeth.h"
+#else
+#error "On ESP-IDF 6 this example supports QEMU only (the drivers for real Ethernet chips moved to the component registry); use ESP-IDF 5.x"
+#endif
 #endif
 
 static const char *TAG = "eth_main";
@@ -54,7 +58,12 @@ static void eth_start(void) {
 #if CONFIG_EXAMPLE_ETH_OPENETH
     phy_config.autonego_timeout_ms = 100;
     mac = esp_eth_mac_new_openeth(&mac_config);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    /* The chip-specific PHY drivers moved to the component registry */
+    phy = esp_eth_phy_new_generic(&phy_config);
+#else
     phy = esp_eth_phy_new_dp83848(&phy_config);
+#endif
 #elif CONFIG_EXAMPLE_ETH_WT32_ETH01
     /* GPIO16 powers the board's 50 MHz oscillator, which feeds the RMII
      * clock into GPIO0 (the EMAC default, EMAC_CLK_EXT_IN). */

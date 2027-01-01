@@ -122,7 +122,7 @@ echo "hi" | nc -u -w1 <device-vpn-ip> 9000     # basic_connect replies "ECHO: hi
 | Example | What it shows |
 |---|---|
 | `basic_connect` | WiFi, UDP echo on port 9000. Optional stop/start soak test (`ML_EXAMPLE_LIFECYCLE_CYCLES`). |
-| `ethernet_connect` | Ethernet: WT32-ETH01 (ESP32 + LAN8720), a W5500 SPI module, or QEMU's emulated MAC. ESP-IDF 5.x. |
+| `ethernet_connect` | Ethernet: WT32-ETH01 (ESP32 + LAN8720), a W5500 SPI module, or QEMU's emulated MAC. ESP-IDF 5.x (QEMU: also 6.x). |
 | `cellular_connect` | 4G only (PPP or AT bridge), UDP or TCP to a peer. |
 | `cellular_heartbeat` | 4G heartbeat / dead-man pattern between two peers. |
 | `failover_connect` | WiFi primary with cellular failover (`CONFIG_ML_ENABLE_NET_SWITCH`). |

@@ -19,19 +19,27 @@ concurrency:
 
 jobs:
   headscale-qemu:
-    name: Headscale + Tailscale client + QEMU
+    name: Headscale + Tailscale client + QEMU / IDF ${{ matrix.idf }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both major versions: building is not enough (issue #48 only crashed
+        # at run time, on 6.1)
+        idf: [v5.5.6, v6.1.1]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Run
+        env:
+          IDF_IMAGE: espressif/idf:${{ matrix.idf }}
         run: bash tests/conformance/headscale_qemu.sh
       - name: Keep logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: conformance-logs
+          name: conformance-logs-${{ matrix.idf }}
           path: build-conformance/*.log
           if-no-files-found: ignore
