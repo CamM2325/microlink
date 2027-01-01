@@ -1119,6 +1119,12 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     p->last_full_ping_ms = 0;
     p->wg_peer_index = -1;
     p->last_hs_kick_ms = 0;
+#if CONFIG_ML_DERP_PEER_REGIONS
+    p->derp_route = 0;
+    p->derp2_want = 0;
+    p->derp2_step = 0;
+    p->derp2_dial_ms = 0;
+#endif
 
     char ip_str[16];
     microlink_ip_to_str(update->vpn_ip, ip_str);
@@ -2786,6 +2792,114 @@ static void disco_periodic_probes(microlink_t *ml) {
     }
 }
 
+#if CONFIG_ML_DERP_PEER_REGIONS
+/* ============================================================================
+ * Second DERP connection (see ml_derp2_t): which region, and for how long
+ * ========================================================================== */
+
+#define DERP2_SERVICE_MS    250
+#define DERP2_NOW_MS        10000   /* peer with traffic: dial at once, then after 20, 40 ... 320 s */
+#define DERP2_LAZY_MS       30000   /* other peers: after 30 s, then 1, 2 ... 32 min */
+#define DERP2_ATTEMPT_MS    20000   /* a peer gets this long to answer */
+#define DERP2_LINGER_MS     3000
+#define DERP2_RETRY_MS      15000   /* after a failed connect: 15 s ... 8 min */
+
+/* Without a direct path, and worth contacting */
+static bool derp2_needs(microlink_t *ml, const ml_peer_t *p) {
+    return p->active && p->online && !p->has_direct_path &&
+           ml_config_peer_is_allowed(ml->config_httpd, p->vpn_ip);
+}
+
+/* The peer to dial for, or -1: traffic first, otherwise the one that waited longest */
+static int derp2_pick(microlink_t *ml, uint64_t now) {
+    int best = -1;
+    for (int i = 0; i < ml->peer_count; i++) {
+        ml_peer_t *p = &ml->peers[i];
+        if (!p->online || p->has_direct_path) {     /* start over when it is needed again */
+            p->derp2_step = 0;
+            p->derp2_dial_ms = 0;
+            p->derp2_want = 0;
+        }
+        if (!p->derp2_want || !derp2_needs(ml, p)) continue;
+        bool traffic = p->derp2_want == ML_DERP2_WANT_NOW;
+        if (p->derp2_dial_ms == 0 && !traffic) p->derp2_dial_ms = now;  /* it may reach us first */
+        uint64_t wait = traffic ? (uint64_t)DERP2_NOW_MS << (p->derp2_step < 5 ? p->derp2_step : 5)
+                                : (uint64_t)DERP2_LAZY_MS << (p->derp2_step < 6 ? p->derp2_step : 6);
+        if (p->derp2_dial_ms != 0 && !(traffic && p->derp2_step == 0) && now - p->derp2_dial_ms < wait) continue;
+        if (best < 0 || p->derp2_want > ml->peers[best].derp2_want ||
+            (p->derp2_want == ml->peers[best].derp2_want && p->derp2_dial_ms < ml->peers[best].derp2_dial_ms)) {
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void derp2_service(microlink_t *ml, uint64_t now) {
+    ml_derp2_t *d = &ml->derp2;
+    if (!d->enabled || now - d->last_service_ms < DERP2_SERVICE_MS) return;
+    d->last_service_ms = now;
+
+    switch (__atomic_load_n(&d->state, __ATOMIC_ACQUIRE)) {
+    case ML_DERP2_IDLE: {
+        if (!ml->derp.connected || now < d->next_dial_ms) break;
+        int idx = derp2_pick(ml, now);
+        if (idx < 0) break;
+        uint16_t region = ml->peers[idx].derp_region;
+        for (int i = 0; i < ml->peer_count; i++) {  /* one dial serves all peers there */
+            ml_peer_t *p = &ml->peers[i];
+            if (p->derp_region != region || !derp2_needs(ml, p)) continue;
+            p->derp2_want = 0;
+            p->derp2_dial_ms = now;
+            if (p->derp2_step < 6) p->derp2_step++;
+        }
+        d->next_contact = 0;
+        esp_err_t err = ml_derp2_dial(ml, region);
+        ESP_LOGI(TAG, "DERP2: region %u for %s%s%s", region, ml->peers[idx].hostname,
+                 err == ESP_OK ? "" : " not dialled: ", err == ESP_OK ? "" : esp_err_to_name(err));
+        if (err != ESP_OK) d->next_dial_ms = now + DERP2_RETRY_MS;
+        break;
+    }
+    case ML_DERP2_UP: {
+        /* Introduce ourselves, one peer per round: our pings open our NAT and
+         * the CallMeMaybe makes the peer ping us, which opens the other one */
+        for (; d->next_contact < ml->peer_count; d->next_contact++) {
+            ml_peer_t *p = &ml->peers[d->next_contact];
+            if (p->derp_region != d->conn.region || !derp2_needs(ml, p)) continue;
+            disco_send_call_me_maybe(ml, d->next_contact);
+            disco_ping_round(ml, d->next_contact++, true);
+            p->last_upgrade_ms = now - ML_DISCO_UPGRADE_INTERVAL_MS + ML_DISCO_PING_INTERVAL_MS;
+            return;
+        }
+        uint64_t up = now - d->up_ms;
+        bool needed = up < DERP2_LINGER_MS, waiting = false;
+        for (int i = 0; i < ml->peer_count; i++) {
+            const ml_peer_t *p = &ml->peers[i];
+            if (!derp2_needs(ml, p)) continue;
+            if (p->derp_region == d->conn.region) needed |= up < DERP2_ATTEMPT_MS;
+            else waiting |= p->derp2_want == ML_DERP2_WANT_NOW;
+        }
+        /* Peers with traffic in two other regions take turns */
+        uint32_t idle = (uint32_t)now - d->last_data_ms;
+        needed |= idle < (waiting ? ML_DERP2_IDLE_MS / 6 : ML_DERP2_IDLE_MS);
+        if (!needed || !ml->derp.connected || d->conn.region == ml->derp.region) d->close_req = true;
+        break;
+    }
+    case ML_DERP2_DONE:
+        if (d->up_ms) {
+            d->fail_step = 0;
+            d->next_dial_ms = now + 1000;
+        } else {
+            d->next_dial_ms = now + ((uint64_t)DERP2_RETRY_MS << d->fail_step);
+            if (d->fail_step < 5) d->fail_step++;
+        }
+        __atomic_store_n(&d->state, ML_DERP2_IDLE, __ATOMIC_RELEASE);
+        break;
+    default:
+        break;
+    }
+}
+#endif
+
 /* ============================================================================
  * WG Manager Task
  * ========================================================================== */
@@ -2958,6 +3072,9 @@ void ml_wg_mgr_task(void *arg) {
             last_disco_probe_ms = now;
             ESP_LOGD(TAG, "disco_periodic_probes: %lu ms", (unsigned long)dt);
         }
+#if CONFIG_ML_DERP_PEER_REGIONS
+        derp2_service(ml, now);
+#endif
 
         /* No trailing delay: the blocking receive above paces the loop and
          * yields whenever there is nothing to do. */

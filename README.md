@@ -230,6 +230,7 @@ override the Kconfig defaults at runtime.
 | `ML_MAX_PEERS` | 16 | Peers tracked (and WireGuard tunnels), 1–64. |
 | `ML_DERP_AUTO_REGION` | y | Measure the DERP regions and use the fastest as home region. `microlink_config_t.derp_region` overrides it. |
 | `ML_DERP_REGION` | 9 | Home DERP region until measured, or with `ML_DERP_AUTO_REGION` off. |
+| `ML_DERP_PEER_REGIONS` | y | Also reach peers whose home DERP region is another one, over a second DERP connection that is open only while needed. PSRAM boards only. |
 | `ML_IPN_VERSION` | empty | Tailscale version to report. Without one, the admin console calls the device "too old" for some actions. |
 | `ML_DERP_VERIFY_CERT` | y | Verify DERP TLS certificates against the ESP-IDF CA bundle. |
 | `ML_PRIORITY_PEER_IP` | "" | Same as `priority_peer_ip`. |

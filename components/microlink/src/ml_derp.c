@@ -320,9 +320,54 @@ static pkt_type_t classify_packet(const uint8_t *data, size_t len) {
     return PKT_UNKNOWN;
 }
 
-static void route_derp_packet(microlink_t *ml, uint8_t *data, size_t len,
+#if CONFIG_ML_DERP_PEER_REGIONS
+static ml_peer_t *peer_by_key(microlink_t *ml, const uint8_t *key) {
+    for (int i = 0; i < ml->peer_count; i++) {
+        if (ml->peers[i].active && memcmp(ml->peers[i].public_key, key, 32) == 0) return &ml->peers[i];
+    }
+    return NULL;
+}
+
+/* WireGuard transport data with something in it; a keepalive has 32 bytes */
+static bool is_wg_data(const uint8_t *data, size_t len) {
+    return len > 32 && data[0] == 0x04 && data[1] == 0 && data[2] == 0 && data[3] == 0;
+}
+
+/* Which connection reaches the peer? Ours when it uses the same region or was
+ * last heard from there (reference client: derpRoute), the second one when that
+ * goes to the peer's region. Otherwise NULL, and the peer is noted for a dial. */
+static QueueHandle_t derp_pick_queue(microlink_t *ml, const uint8_t *key,
+                                     const uint8_t *data, size_t len) {
+    ml_derp2_t *d = &ml->derp2;
+    uint16_t home = ml->derp.region;
+    if (!d->enabled || home == 0 || ml_at_socket_is_ready()) return ml->derp_tx_queue;
+    ml_peer_t *p = peer_by_key(ml, key);
+    if (!p || p->derp_region == 0 || p->derp_region == home || p->derp_route == home) {
+        return ml->derp_tx_queue;
+    }
+    int state = __atomic_load_n(&d->state, __ATOMIC_ACQUIRE);
+    if ((state == ML_DERP2_DIALING || state == ML_DERP2_UP) &&
+        (d->conn.region == p->derp_region || d->conn.region == p->derp_route)) {
+        if (is_wg_data(data, len)) d->last_data_ms = (uint32_t)ml_get_time_ms();
+        return d->tx_queue;
+    }
+    bool now = classify_packet(data, len) != PKT_DISCO && !(len == 32 && data[0] == 0x04);
+    if (now) p->derp2_want = ML_DERP2_WANT_NOW;
+    else if (p->derp2_want == 0) p->derp2_want = ML_DERP2_WANT_LAZY;
+    return NULL;
+}
+#endif
+
+static void route_derp_packet(microlink_t *ml, ml_derp_conn_t *c, uint8_t *data, size_t len,
                                const uint8_t *src_pubkey) {
     pkt_type_t type = classify_packet(data, len);
+#if CONFIG_ML_DERP_PEER_REGIONS
+    ml_peer_t *peer = peer_by_key(ml, src_pubkey);
+    if (peer) peer->derp_route = c->region;
+    if (c == &ml->derp2.conn && is_wg_data(data, len)) ml->derp2.last_data_ms = (uint32_t)ml_get_time_ms();
+#else
+    (void)c;
+#endif
 
     ml_rx_packet_t pkt = {
         .data = data,
@@ -349,7 +394,7 @@ static void dispatch_derp_frame(microlink_t *ml, ml_derp_conn_t *c, uint8_t fram
                      (int)payload_len,
                      src_key[0], src_key[1], src_key[2], src_key[3],
                      payload_len > 0 ? payload[0] : 0xFF);
-            route_derp_packet(ml, payload, payload_len, src_key);
+            route_derp_packet(ml, c, payload, payload_len, src_key);
             return;  /* payload ownership transferred */
         }
         break;
@@ -375,6 +420,10 @@ static void dispatch_derp_frame(microlink_t *ml, ml_derp_conn_t *c, uint8_t fram
             ESP_LOGD(TAG, "DERP PeerGone: %02x%02x%02x%02x (len=%d)",
                      payload[0], payload[1], payload[2], payload[3],
                      (int)payload_len);
+#if CONFIG_ML_DERP_PEER_REGIONS
+            ml_peer_t *peer = peer_by_key(ml, payload);
+            if (peer && peer->derp_route == c->region) peer->derp_route = 0;
+#endif
         }
         break;
 
@@ -542,6 +591,12 @@ esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len) {
     if (!ml || !dest_key || !data || len == 0) return ESP_ERR_INVALID_ARG;
 
+    QueueHandle_t queue = ml->derp_tx_queue;
+#if CONFIG_ML_DERP_PEER_REGIONS
+    queue = derp_pick_queue(ml, dest_key, data, len);
+    if (!queue) return ESP_OK;   /* lost, like any datagram to a peer the relay does not know */
+#endif
+
     uint8_t *pkt_data = malloc(len);
     if (!pkt_data) return ESP_ERR_NO_MEM;
     memcpy(pkt_data, data, len);
@@ -558,8 +613,8 @@ esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
     bool is_wg_handshake = (len >= 4 && (data[0] == 0x01 || data[0] == 0x02));
 
     /* Try to send to queue */
-    if ((is_wg_handshake ? xQueueSendToFront(ml->derp_tx_queue, &item, 0)
-                         : xQueueSend(ml->derp_tx_queue, &item, 0)) == pdTRUE) {
+    if ((is_wg_handshake ? xQueueSendToFront(queue, &item, 0)
+                         : xQueueSend(queue, &item, 0)) == pdTRUE) {
         derp_wake(ml);
         return ESP_OK;
     }
@@ -567,10 +622,10 @@ esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
     /* Queue full - backpressure: drop oldest, retry up to 3 times */
     for (int i = 0; i < 3; i++) {
         ml_derp_tx_item_t dropped;
-        if (xQueueReceive(ml->derp_tx_queue, &dropped, 0) == pdTRUE) {
+        if (xQueueReceive(queue, &dropped, 0) == pdTRUE) {
             free(dropped.data);  /* Drop oldest */
         }
-        if (xQueueSend(ml->derp_tx_queue, &item, 0) == pdTRUE) {
+        if (xQueueSend(queue, &item, 0) == pdTRUE) {
             derp_wake(ml);
             return ESP_OK;
         }
@@ -1133,7 +1188,7 @@ static esp_err_t derp_session_open(microlink_t *ml, ml_derp_conn_t *c, int sock,
     }
 
     /* Send NotePreferred (type 0x07): this is our preferred DERP */
-    {
+    if (c == &ml->derp) {
         uint8_t preferred = 0x01;
         derp_write_frame(c, DERP_FRAME_NOTE_PREFERRED, &preferred, 1);
     }
@@ -1150,6 +1205,56 @@ static esp_err_t derp_session_open(microlink_t *ml, ml_derp_conn_t *c, int sock,
     }
 
     return ESP_OK;
+}
+
+/* Resolve the relay and connect to it. Returns the socket (10 s I/O timeouts),
+ * -1 on failure. *dns_done_us: when the name was resolved (timing log). */
+static int derp_tcp_connect(microlink_t *ml, const char *derp_host, int derp_port,
+                            int64_t *dns_done_us) {
+    /* DNS resolve — accept IPv4 or IPv6 (carrier may be IPv6-only) */
+    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
+    struct addrinfo *res = NULL;
+    char port_str[6];
+    snprintf(port_str, sizeof(port_str), "%d", derp_port);
+
+    if (ml_getaddrinfo(derp_host, port_str, &hints, &res) != 0 || !res) {
+        ESP_LOGE(TAG, "DNS resolve failed for %s", derp_host);
+        return -1;
+    }
+    if (ml_shutdown_requested(ml)) {
+        ml_freeaddrinfo(res);
+        return -1;
+    }
+
+    *dns_done_us = esp_timer_get_time();
+
+    /* TCP connect — use address family from DNS result */
+    int sock = ml_socket(res->ai_family, SOCK_STREAM, 0);
+    if (sock < 0) {
+        ml_freeaddrinfo(res);
+        return -1;
+    }
+
+    /* Set socket I/O timeouts. */
+    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    ml_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    ml_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    if (ml_connect_interruptible(ml, sock, res->ai_addr, res->ai_addrlen, DERP_CONNECT_TIMEOUT_MS) < 0) {
+        int err = errno;
+        if (!ml_shutdown_requested(ml)) {
+            ESP_LOGE(TAG, "TCP connect failed: %d", err);
+        }
+        ml_close_sock(sock);
+        ml_freeaddrinfo(res);
+        return -1;
+    }
+    ml_freeaddrinfo(res);
+    if (ml_shutdown_requested(ml)) {
+        ml_close_sock(sock);
+        return -1;
+    }
+    return sock;
 }
 
 esp_err_t ml_derp_connect(microlink_t *ml) {
@@ -1228,48 +1333,9 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     ESP_LOGI(TAG, "Connecting to DERP %s:%d (region %d)",
              derp_host, derp_port, derp_region_used);
 
-    /* DNS resolve — accept IPv4 or IPv6 (carrier may be IPv6-only) */
-    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
-    struct addrinfo *res = NULL;
-    char port_str[6];
-    snprintf(port_str, sizeof(port_str), "%d", derp_port);
-
-    if (ml_getaddrinfo(derp_host, port_str, &hints, &res) != 0 || !res) {
-        ESP_LOGE(TAG, "DNS resolve failed for %s", derp_host);
-        return ESP_FAIL;
-    }
-    if (ml_shutdown_requested(ml)) {
-        ml_freeaddrinfo(res);
-        return ESP_FAIL;
-    }
-
-    int64_t t_derp_dns = esp_timer_get_time();
-    ESP_LOGD(TAG, "[TIMING] DERP DNS: %ld ms", (long)((t_derp_dns - t_derp_start) / 1000));
-
-    /* TCP connect — use address family from DNS result */
-    int sock = ml_socket(res->ai_family, SOCK_STREAM, 0);
+    int64_t t_derp_dns = t_derp_start;
+    int sock = derp_tcp_connect(ml, derp_host, derp_port, &t_derp_dns);
     if (sock < 0) {
-        ml_freeaddrinfo(res);
-        return ESP_FAIL;
-    }
-
-    /* Set socket I/O timeouts. */
-    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
-    ml_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    ml_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    if (ml_connect_interruptible(ml, sock, res->ai_addr, res->ai_addrlen, DERP_CONNECT_TIMEOUT_MS) < 0) {
-        int err = errno;
-        if (!ml_shutdown_requested(ml)) {
-            ESP_LOGE(TAG, "TCP connect failed: %d", err);
-        }
-        ml_close_sock(sock);
-        ml_freeaddrinfo(res);
-        return ESP_FAIL;
-    }
-    ml_freeaddrinfo(res);
-    if (ml_shutdown_requested(ml)) {
-        ml_close_sock(sock);
         return ESP_FAIL;
     }
 
@@ -1277,6 +1343,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     ESP_LOGD(TAG, "[TIMING] DERP TCP connect: %ld ms", (long)((t_derp_tcp - t_derp_dns) / 1000));
 
     int64_t t_derp_tls = t_derp_tcp;
+    ml->derp.region = derp_region_used;
     if (derp_session_open(ml, &ml->derp, sock, derp_host, &t_derp_tls) != ESP_OK) {
         return ESP_FAIL;
     }
@@ -1325,3 +1392,83 @@ void ml_derp_disconnect(microlink_t *ml) {
 
     ESP_LOGI(TAG, "DERP disconnected");
 }
+
+#if CONFIG_ML_DERP_PEER_REGIONS
+/* ============================================================================
+ * Second DERP connection (see ml_derp2_t; derp2_service() in ml_wg_mgr.c)
+ * ========================================================================== */
+
+void ml_derp2_drain(ml_derp2_t *d) {
+    ml_derp_tx_item_t item;
+    while (d->tx_queue && xQueueReceive(d->tx_queue, &item, 0) == pdTRUE) free(item.data);
+}
+
+/* The whole life of one connection */
+static void derp2_task(void *arg) {
+    microlink_t *ml = (microlink_t *)arg;
+    ml_derp2_t *d = &ml->derp2;
+    ml_derp_conn_t *c = &d->conn;
+    int64_t unused_us;
+
+    int sock = derp_tcp_connect(ml, d->node.hostname, d->node.derp_port ? d->node.derp_port : ML_DERP_PORT, &unused_us);
+    if (sock >= 0 && derp_session_open(ml, c, sock, d->node.hostname, &unused_us) == ESP_OK) {
+        uint32_t rx = 0, tx = 0;
+        c->connected = true;
+        d->up_ms = ml_get_time_ms();
+        ESP_LOGI(TAG, "DERP2: region %u up", c->region);
+        __atomic_store_n(&d->state, ML_DERP2_UP, __ATOMIC_RELEASE);
+
+        while (!d->close_req && !ml_shutdown_requested(ml)) {
+            int ret = poll_derp_read(ml, c);
+            if (ret < 0) break;
+            rx += ret;
+            /* Nothing read: wait for something to send, which paces the loop */
+            ml_derp_tx_item_t item;
+            for (int n = 0; ret >= 0 && n < 8; n++) {
+                if (xQueueReceive(d->tx_queue, &item, n == 0 && ret == 0 ? pdMS_TO_TICKS(20) : 0) != pdTRUE) break;
+                if (derp_send_packet(c, item.dest_pubkey, item.data, item.len) < 0) ret = -1;
+                else tx++;
+                free(item.data);
+            }
+            if (ret < 0) break;
+        }
+        ESP_LOGI(TAG, "DERP2: region %u closed after %lu s (rx=%lu tx=%lu stack_free=%lu)", c->region,
+                 (unsigned long)((ml_get_time_ms() - d->up_ms) / 1000), (unsigned long)rx, (unsigned long)tx,
+                 (unsigned long)uxTaskGetStackHighWaterMark(NULL));
+    }
+    c->connected = false;
+    derp_conn_close(c);
+    __atomic_store_n(&d->state, ML_DERP2_DONE, __ATOMIC_RELEASE);
+    ml_task_exit(ml, ML_TASK_BIT_DERP2);
+}
+
+esp_err_t ml_derp2_dial(microlink_t *ml, uint16_t region) {
+    ml_derp2_t *d = &ml->derp2;
+    d->node.hostname[0] = '\0';
+    for (int i = 0; i < ml->derp_region_count; i++) {
+        const ml_derp_region_t *r = &ml->derp_regions[i];
+        for (int n = 0; r->region_id == region && n < r->node_count && !d->node.hostname[0]; n++) {
+            if (!r->nodes[n].stun_only) d->node = r->nodes[n];
+        }
+    }
+    if (!d->node.hostname[0]) return ESP_ERR_NOT_FOUND;
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < ML_DERP2_MIN_INTERNAL) return ESP_ERR_NO_MEM;
+    if (!d->tx_queue) d->tx_queue = xQueueCreate(ML_DERP_TX_QUEUE_DEPTH, sizeof(ml_derp_tx_item_t));
+    if (!d->tx_queue) return ESP_ERR_NO_MEM;
+
+    ml_derp2_drain(d);          /* what was queued while the last one ended */
+    d->conn.region = region;
+    d->close_req = false;
+    d->up_ms = 0;
+    d->last_data_ms = (uint32_t)ml_get_time_ms() - ML_DERP2_IDLE_MS;    /* none yet */
+    __atomic_store_n(&d->state, ML_DERP2_DIALING, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&ml->tasks_alive, ML_TASK_BIT_DERP2, __ATOMIC_RELEASE);
+    if (xTaskCreatePinnedToCore(derp2_task, "ml_derp2", ML_TASK_DERP2_STACK, ml,
+                                ML_TASK_DERP2_PRIO, NULL, ML_TASK_DERP_TX_CORE) != pdPASS) {
+        __atomic_fetch_and(&ml->tasks_alive, ~ML_TASK_BIT_DERP2, __ATOMIC_RELEASE);
+        __atomic_store_n(&d->state, ML_DERP2_IDLE, __ATOMIC_RELEASE);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+#endif

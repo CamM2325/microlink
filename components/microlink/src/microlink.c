@@ -226,11 +226,12 @@ void ml_task_exit(microlink_t *ml, uint32_t task_bit) {
 }
 
 static void ml_describe_tasks(uint32_t mask, char *out, size_t out_len) {
-    snprintf(out, out_len, "%s%s%s%s",
+    snprintf(out, out_len, "%s%s%s%s%s",
              (mask & ML_TASK_BIT_NET_IO)  ? " net_io"  : "",
              (mask & ML_TASK_BIT_DERP_TX) ? " derp_tx" : "",
              (mask & ML_TASK_BIT_COORD)   ? " coord"   : "",
-             (mask & ML_TASK_BIT_WG_MGR)  ? " wg_mgr"  : "");
+             (mask & ML_TASK_BIT_WG_MGR)  ? " wg_mgr"  : "",
+             (mask & ML_TASK_BIT_DERP2)   ? " derp2"   : "");
 }
 
 /* Wait until every task has exited or timeout_ms passes. Returns the mask of
@@ -291,6 +292,12 @@ static void ml_release_run_resources(microlink_t *ml) {
      * ml_derp_disconnect); these only catch a task that never ran. */
     if (ml->coord_sock >= 0)  { ml_close_sock(ml->coord_sock);  ml->coord_sock = -1; }
     if (ml->derp.sockfd >= 0) { ml_derp_disconnect(ml); }
+#if CONFIG_ML_DERP_PEER_REGIONS
+    ml_derp2_drain(&ml->derp2);
+    __atomic_store_n(&ml->derp2.state, ML_DERP2_IDLE, __ATOMIC_RELEASE);
+    ml->derp2.next_dial_ms = 0;
+    ml->derp2.fail_step = 0;
+#endif
 
     if (ml->wg_netif) {
         /* wg_mgr removes and frees the netif on exit; if it is still here
@@ -332,6 +339,9 @@ static void ml_release(microlink_t *ml) {
     ml_release_run_resources(ml);
 
     if (ml->derp_tx_queue)     { vQueueDelete(ml->derp_tx_queue);     ml->derp_tx_queue = NULL; }
+#if CONFIG_ML_DERP_PEER_REGIONS
+    if (ml->derp2.tx_queue)    { vQueueDelete(ml->derp2.tx_queue);    ml->derp2.tx_queue = NULL; }
+#endif
     if (ml->disco_rx_queue)    { vQueueDelete(ml->disco_rx_queue);    ml->disco_rx_queue = NULL; }
     if (ml->wg_rx_queue)       { vQueueDelete(ml->wg_rx_queue);       ml->wg_rx_queue = NULL; }
     if (ml->stun_rx_queue)     { vQueueDelete(ml->stun_rx_queue);     ml->stun_rx_queue = NULL; }
@@ -516,6 +526,10 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->stun_sock = -1;
     ml->stun_sock6 = -1;
     ml->derp.sockfd = -1;
+#if CONFIG_ML_DERP_PEER_REGIONS
+    ml->derp2.conn.sockfd = -1;
+    ml->derp2.enabled = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
+#endif
     ml->derp_wake_fd = -1;   /* created by the DERP task (eventfd); before any
                               * error path, so ml_release() never closes fd 0 */
 
@@ -904,6 +918,9 @@ esp_err_t microlink_stop(microlink_t *ml) {
     uint32_t alive = ml_join_tasks(ml, ML_STOP_GRACE_MS);
     uint32_t waited = ML_STOP_GRACE_MS;
     int coord_fd_done = -1, derp_fd_done = -1;
+#if CONFIG_ML_DERP_PEER_REGIONS
+    int derp2_fd_done = -1;
+#endif
     while (alive && waited < CONFIG_ML_STOP_TIMEOUT_MS) {
         /* A task that was between connections (DNS, TCP connect) may open a
          * new socket after the first pass; shut that one down too. Each
@@ -918,6 +935,13 @@ esp_err_t microlink_stop(microlink_t *ml) {
             ml_unblock_socket(fd);
             derp_fd_done = fd;
         }
+#if CONFIG_ML_DERP_PEER_REGIONS
+        fd = ml->derp2.conn.sockfd;
+        if ((alive & ML_TASK_BIT_DERP2) && fd >= 0 && fd != derp2_fd_done) {
+            ml_unblock_socket(fd);
+            derp2_fd_done = fd;
+        }
+#endif
         uint32_t slice = CONFIG_ML_STOP_TIMEOUT_MS - waited;
         if (slice > 2000) slice = 2000;
         alive = ml_join_tasks(ml, slice);
