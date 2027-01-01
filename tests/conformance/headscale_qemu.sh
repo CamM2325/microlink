@@ -118,7 +118,7 @@ docker run --rm -v "$REPO:/src" -v "$OUT:/out" -w /src/examples/ethernet_connect
     set -e
     # Also after a failed build, or the next run could not delete the files.
     # The component manager writes next to the project.
-    trap "chown -R '"$(id -u):$(id -g)"' /out dependencies.lock managed_components 2> /dev/null || true" EXIT
+    trap "chown -R '"$(id -u):$(id -g)"' /out /src/examples/ethernet_connect/dependencies.lock /src/examples/ethernet_connect/managed_components 2> /dev/null || true" EXIT
     . "$IDF_PATH/export.sh" > /dev/null 2>&1
     idf.py -B /out/build -D SDKCONFIG=/out/sdkconfig \
         -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.qemu.defaults;/out/sdkconfig.conformance.defaults" \
