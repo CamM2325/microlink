@@ -1,5 +1,5 @@
 ## IDF Component Manager manifest for microlink (ESP Component Registry package)
-version: "2.3.0"
+version: "2.4.0"
 description: >-
   Tailscale-compatible WireGuard VPN client for ESP32: Noise control protocol,
   DISCO/STUN NAT traversal, DERP relay, ACL enforcement, subnet routes, over

@@ -133,7 +133,7 @@ published on the [ESP Component Registry](https://components.espressif.com/compo
 as `camm2325/microlink`; from your project directory run:
 
 ```bash
-idf.py add-dependency "camm2325/microlink^2.3.0"
+idf.py add-dependency "camm2325/microlink^2.4.0"
 ```
 
 Or use it from a clone: add this repository's `components` directory to your project's
