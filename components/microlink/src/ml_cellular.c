@@ -814,7 +814,15 @@ static void ppp_rx_task(void *arg)
 
     int rx_frame_count = 0;
     while (s_cell.ppp_running) {
-        int len = uart_read_bytes(UART_NUM, buf, UART_RX_BUF_SIZE, pdMS_TO_TICKS(100));
+        /* Wait for the first byte only, then take what is there: asking for a
+         * full buffer held every packet back until the 100 ms were over. */
+        int len = uart_read_bytes(UART_NUM, buf, 1, pdMS_TO_TICKS(100));
+        size_t more = 0;
+        if (len == 1 && uart_get_buffered_data_len(UART_NUM, &more) == ESP_OK && more > 0) {
+            if (more > UART_RX_BUF_SIZE - 1) more = UART_RX_BUF_SIZE - 1;
+            int n = uart_read_bytes(UART_NUM, buf + 1, more, 0);
+            if (n > 0) len += n;
+        }
         if (len > 0) {
             rx_frame_count++;
             if (rx_frame_count <= 15) {  /* Log first 15 RX chunks for debugging */
